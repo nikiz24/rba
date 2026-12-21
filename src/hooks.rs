@@ -40,7 +40,7 @@ fn session_message(input: &Value) -> Option<String> {
         }
         let mut message = if mixed {
             String::from(
-                "Mixed Rust app. Preview 'rba plan --apps --json' at the repo root. Keep app tests and CI. Check 'rba guard --help' before large parallel builds.",
+                "Mixed Rust app. Preview 'rba plan --apps --json' at the repo root. Keep app tests and CI. For disk events use 'rba observe --events-file FILE -- COMMAND' with a new temp path. See 'rba guard --help' for parallel builds.",
             )
         } else {
             String::from(

@@ -199,6 +199,8 @@ fn session_offers_the_app_plan_only_with_rust_and_an_app_marker() {
     fs::write(s.0.join("package.json"), "{}").unwrap();
     assert!(hint().is_empty());
     repo(&s);
-    assert!(hint().contains("plan --apps --json"));
+    let mixed = hint();
+    assert!(mixed.contains("plan --apps --json"));
+    assert!(mixed.contains("observe --events-file"));
     assert!(!s.0.join("cache").exists());
 }

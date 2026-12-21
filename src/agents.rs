@@ -9,7 +9,8 @@ use std::{
 
 const PREVIOUS_INSTRUCTIONS: &str = "For Rust work, if rba is installed, use 'rba cargo' for check, build, test, clippy and run. Preserve explicit flags, test scope and CI commands. For local iteration, inspect 'rba plan --json' or run 'rba test --affected'. Look for existing helpers with 'rba reuse --find NAME --json' before adding one. Check 'rba storage --json' under disk pressure. Preview with 'rba gc --json' and ask before applying cleanup. Avoid routine cargo clean.";
 const GUARD_INSTRUCTIONS: &str = "For Rust work, use 'rba cargo' for check, build, test, clippy and run when installed. Preserve flags, test scope and CI. For local edits, preview 'rba plan --json' or run 'rba test --affected'. Find helpers with 'rba reuse --nested --find NAME --json'. Under disk pressure check 'rba storage --json'. For long mobile or web builds use 'rba observe --json -- COMMAND' or 'rba guard --help' for coordinated budgets. Preview 'rba gc --json', ask before cleanup and recheck actual free space. Avoid routine cargo clean.";
-pub const INSTRUCTIONS: &str = "For Rust work, use 'rba cargo' for check, build, test, clippy and run when installed. Preserve flags, test scope and CI. For local edits, preview 'rba plan --json' or run 'rba test --affected'. Find helpers with 'rba reuse --nested --find NAME --json'. Under disk pressure check 'rba storage --json'. In mixed apps preview 'rba plan --apps --json'. For long builds try 'rba observe --json -- COMMAND' or 'rba guard --peak-mib N --dry-run --json' with an estimated peak. Preview 'rba gc --json', ask before cleanup and recheck actual free space. Avoid routine cargo clean.";
+const APPS_INSTRUCTIONS: &str = "For Rust work, use 'rba cargo' for check, build, test, clippy and run when installed. Preserve flags, test scope and CI. For local edits, preview 'rba plan --json' or run 'rba test --affected'. Find helpers with 'rba reuse --nested --find NAME --json'. Under disk pressure check 'rba storage --json'. In mixed apps preview 'rba plan --apps --json'. For long builds try 'rba observe --json -- COMMAND' or 'rba guard --peak-mib N --dry-run --json' with an estimated peak. Preview 'rba gc --json', ask before cleanup and recheck actual free space. Avoid routine cargo clean.";
+pub const INSTRUCTIONS: &str = "For Rust work, use 'rba cargo' for check, build, test, clippy and run when installed. Preserve flags, test scope and CI. For local edits, preview 'rba plan --json' or run 'rba test --affected'. Find helpers with 'rba reuse --nested --find NAME --json'. Under disk pressure check 'rba storage --json'. In mixed apps preview 'rba plan --apps --json'. For disk events use 'rba observe --events-file FILE -- COMMAND' with a new temporary path per run. Preview a build budget with 'rba guard --peak-mib N --dry-run --json'. Preview 'rba gc --json', ask before cleanup and recheck actual free space. Avoid routine cargo clean.";
 
 const USAGE: &str =
     "usage: rba init -g <--codex|--claude|--gemini|--copilot|--opencode> [--dry-run] [--uninstall]";
@@ -207,11 +208,16 @@ fn instructions(old: &str, remove: bool) -> Result<String> {
     if old.contains(BEGIN) || old.contains(END) {
         let prefix = if old.starts_with(BEGIN) { "" } else { "\n\n" };
         let current = format!("{prefix}{block}");
-        let owned = [INSTRUCTIONS, GUARD_INSTRUCTIONS, PREVIOUS_INSTRUCTIONS]
-            .into_iter()
-            .map(|text| format!("{prefix}{BEGIN}\n{text}\n{END}\n"))
-            .find(|block| old.contains(block))
-            .filter(|_| old.matches(BEGIN).count() == 1 && old.matches(END).count() == 1);
+        let owned = [
+            INSTRUCTIONS,
+            APPS_INSTRUCTIONS,
+            GUARD_INSTRUCTIONS,
+            PREVIOUS_INSTRUCTIONS,
+        ]
+        .into_iter()
+        .map(|text| format!("{prefix}{BEGIN}\n{text}\n{END}\n"))
+        .find(|block| old.contains(block))
+        .filter(|_| old.matches(BEGIN).count() == 1 && old.matches(END).count() == 1);
         let Some(owned) = owned else {
             return Err("modified or ambiguous RBA instructions, leaving file unchanged".into());
         };
@@ -363,13 +369,16 @@ mod tests {
     #[test]
     fn upgrades_only_an_intact_portable_guide() {
         let original = "My preferences\n";
-        let previous = format!(
-            "{original}\n\n<!-- rba:begin -->\n{PREVIOUS_INSTRUCTIONS}\n<!-- rba:end -->\n"
-        );
-        let current = instructions(&previous, false).unwrap();
-        assert!(current.contains("rba observe"));
+        let current = instructions(original, false).unwrap();
+        assert!(current.contains("rba observe --events-file"));
         assert_eq!(instructions(&current, true).unwrap(), original);
-        assert_eq!(instructions(&previous, true).unwrap(), original);
-        assert!(instructions(&previous.replace("Rust", "custom"), false).is_err());
+        for guide in [PREVIOUS_INSTRUCTIONS, GUARD_INSTRUCTIONS, APPS_INSTRUCTIONS] {
+            let previous = format!("{original}\n\n<!-- rba:begin -->\n{guide}\n<!-- rba:end -->\n");
+            assert_eq!(instructions(&previous, false).unwrap(), current);
+            assert_eq!(instructions(&previous, true).unwrap(), original);
+            let customized = previous.replace("Rust", "custom");
+            assert!(instructions(&customized, false).is_err());
+            assert!(instructions(&customized, true).is_err());
+        }
     }
 }
