@@ -115,7 +115,7 @@ rba guard --peak-mib 2048 --min-free-mib 1024 --wait-secs 60 -- xcodebuild build
 rba status --json --path web/node_modules --path android/app/build
 ```
 
-AI 读取结果时，建议给 `observe` 或 `guard` 加上 `--events-file`。文件中每行只有一条 RBA JSON 事件，子命令的输出和退出码保持原样。每次运行都要在已有目录里使用新文件名，创建失败时不会启动子命令。单独使用 `--json` 时，事件仍会和构建日志共用标准错误流。
+AI 读取结果时，建议给 `observe` 或 `guard` 加上 `--events-file`。文件中每行只有一条 RBA JSON 事件，子命令的输出和退出码保持原样。每次运行都要在已有目录里使用新文件名，创建失败或检测到文件大小上限不足以写入初始摘要时，不会启动子命令。运行中磁盘仍可能写满，即使构建成功也要检查最终摘要是否存在。单独使用 `--json` 时，事件仍会和构建日志共用标准错误流。
 
 示例为每个检测到的文件系统预留 **2 GiB 新增峰值**，同时保留 **1 GiB 空闲**。若其他任务已预留这部分空间，最多等待 60 秒。请按实际项目调整。Unix 上只有共用 `RBA_HOME` 的 `guard` 任务参与协调，其他进程仍能写盘。两个包装命令均不主动清理、不重定向 Cargo，外部统计目录始终只读。
 

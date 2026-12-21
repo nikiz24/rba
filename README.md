@@ -115,7 +115,7 @@ rba guard --peak-mib 2048 --min-free-mib 1024 --wait-secs 60 -- xcodebuild build
 rba status --json --path web/node_modules --path android/app/build
 ```
 
-For automation, use `--events-file` with `observe` or `guard`. It writes one RBA JSON event per line and preserves the child's output and exit code. Each run needs a new filename in an existing directory. If the file cannot be created, the command won't start. With `--json` alone, events share stderr with build logs.
+For automation, use `--events-file` with `observe` or `guard`. It writes one RBA JSON event per line and preserves the child's output and exit code. Each run needs a new filename in an existing directory. If the file cannot be created or a detected limit prevents writing the initial summary, the command won't start. Check for a final summary even on success. The disk can fill during a build. With `--json` alone, events share stderr with build logs.
 
 The example guard budgets **2 GiB of new writes** and keeps **1 GiB free** on each detected filesystem. If another guard has claimed that space, it waits up to 60 seconds. Use your own estimates. Guards coordinate on Unix through the same `RBA_HOME`. Other processes can still fill the disk. Neither wrapper runs cleanup or redirects Cargo. Extra directories in `status` are read-only.
 

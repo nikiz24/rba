@@ -497,3 +497,104 @@ fn unusable_event_channels_never_start_a_child_or_truncate_another_run() {
         assert!(!s.0.join(name).exists());
     }
 }
+
+fn file_size_limit(cmd: &mut Command, bytes: u64) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: only set the child's resource limit before exec. The
+    // test runner and the host filesystem are unaffected.
+    unsafe {
+        cmd.pre_exec(move || {
+            let limit = libc::rlimit {
+                rlim_cur: bytes as _,
+                rlim_max: bytes as _,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn event_file_must_accept_a_summary_before_starting_the_child() {
+    let s = Sandbox::new();
+    for flags in [&["observe"][..], &["guard", "--peak-mib", "1"]] {
+        for bytes in [0, 80] {
+            let name = format!("{}-{bytes}.jsonl", flags[0]);
+            let mut cmd = s.rba(flags);
+            cmd.args([
+                "--events-file",
+                &name,
+                "--",
+                "sh",
+                "-c",
+                "printf started; exit 17",
+            ]);
+            file_size_limit(&mut cmd, bytes);
+            let output = cmd.output().unwrap();
+            assert!(
+                output.stdout.is_empty(),
+                "{flags:?} {bytes} bytes: {output:?}"
+            );
+            assert_eq!(output.status.code(), Some(2));
+            assert!(text(&output.stderr).contains("events file"));
+            assert!(!s.0.join(name).exists());
+        }
+    }
+    assert!(!s.0.join("cache").exists());
+}
+
+#[test]
+fn event_limit_reached_during_build_preserves_complete_lines_and_child_status() {
+    let s = Sandbox::new();
+    // The extra path becomes readable during the second run, so there
+    // will be one additional pressure event before the final summary.
+    fs::write(s.0.join("blocker"), "").unwrap();
+    let observe = |file: &str, script: &str| {
+        let mut cmd = s.rba(&[
+            "observe",
+            "--events-file",
+            file,
+            "--min-free-mib",
+            "999999999",
+            "--path",
+            "blocker/out",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ]);
+        cmd.env("TMPDIR", &s.0);
+        cmd
+    };
+    ok(&mut observe("baseline", "true"));
+    let baseline = fs::read_to_string(s.0.join("baseline")).unwrap();
+    // Allow room for differences in the number of digits in disk readings,
+    // but not enough for an additional event.
+    let summary_bytes = baseline.lines().last().unwrap().len() as u64 + 64;
+    let mut early = observe("early", "printf started");
+    file_size_limit(&mut early, summary_bytes);
+    let output = early.output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(text(&output.stderr).contains("after initial sampling"));
+    let records = events(&s.0.join("early"));
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["event"], "rba.disk_pressure");
+
+    let mut limited = observe("limited", "mv blocker moved; printf done; exit 17");
+    file_size_limit(&mut limited, baseline.len() as u64 + 64);
+    let output = limited.output().unwrap();
+    assert_eq!(output.status.code(), Some(17));
+    assert_eq!(output.stdout, b"done");
+    assert_eq!(
+        text(&output.stderr)
+            .matches("event output incomplete")
+            .count(),
+        1
+    );
+    let records = events(&s.0.join("limited"));
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().all(|r| r["event"] == "rba.disk_pressure"));
+}

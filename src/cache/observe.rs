@@ -6,8 +6,6 @@ use serde_json::{Value, json};
 use std::{
     env,
     ffi::OsString,
-    fs::File,
-    io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
     time::{Duration, Instant},
@@ -25,48 +23,8 @@ separate temporary disk. A shared disk uses the larger of the two peaks.
 Dry run prints an advisory snapshot on stdout without reserving or running.
 Observe only samples. Neither wrapper runs GC or rewrites the child command.";
 
-enum Events {
-    Human,
-    Stderr,
-    Dedicated(File),
-    Failed,
-}
-
-impl Events {
-    fn open(path: Option<&Path>, json: bool) -> Result<Self> {
-        let Some(path) = path else {
-            return Ok(if json { Self::Stderr } else { Self::Human });
-        };
-        // Create exclusively, with no inherited writer and no truncation of
-        // another run's stream. A failed open must precede admission/spawn.
-        let mut options = File::options();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        Ok(Self::Dedicated(options.open(path).map_err(|err| {
-            format!("cannot create events file {path:?} ({err})")
-        })?))
-    }
-
-    fn emit(&mut self, event: Value) {
-        let mut line = event.to_string();
-        line.push('\n');
-        let result = match self {
-            Self::Stderr => std::io::stderr().lock().write_all(line.as_bytes()),
-            Self::Dedicated(file) => file.write_all(line.as_bytes()),
-            Self::Failed | Self::Human => return,
-        };
-        if let Err(error) = result {
-            // A full disk must not interrupt the foreground build or replace
-            // its exit status. Never mix subsequent events into child logs.
-            *self = Self::Failed;
-            let _ = writeln!(std::io::stderr(), "rba: event output incomplete ({error})");
-        }
-    }
-}
+mod events;
+use events::Events;
 
 #[derive(Default)]
 struct Samples {
@@ -231,7 +189,6 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
     }
     let base = super::root()?;
     let policy = Policy::load(&base)?;
-    let mut events = Events::open(event_path, json)?;
     let json = json || event_path.is_some();
     let discovery = apps.then(crate::apps::Discovery::scan).transpose()?;
     if let Some(scan) = &discovery {
@@ -246,9 +203,9 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
                         json!({"mode":"preview","complete":false,"can_start":null,"reason":reason,"discovery":scan.summary(),"volumes":[]})
                     );
                 } else {
-                    events.emit(
-                        json!({"event":"rba.guard_refused","started":false,"exit_code":2,"reason":reason,"discovery":scan.summary()})
-                    );
+                    let refused = json!({"event":"rba.guard_refused","started":false,"exit_code":2,"reason":reason,"discovery":scan.summary()});
+                    let mut events = Events::open(event_path, json, || refused.clone())?;
+                    events.emit(refused);
                 }
                 return Ok(2);
             }
@@ -286,6 +243,13 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
             discovery.as_ref().map(|s| s.summary()),
         );
     }
+    let summary = |volumes: &[Volume], code: i32, waited: Duration| {
+        json!({"event":"rba.disk_summary","exit_code":code,"peak_bytes":peak,
+            "wait_ms":waited.as_millis(),"complete":volumes.iter().all(|v|v.samples.missing==0) && discovery.as_ref().is_none_or(|d|d.complete()),
+            "discovery":discovery.as_ref().map(|d|d.summary()),
+            "volumes":volumes.iter().map(Volume::summary).collect::<Vec<_>>() })
+    };
+    let mut events = Events::open(event_path, json, || summary(&volumes, 0, Duration::ZERO))?;
     let (program, argv) = command.and_then(|c| c.split_first()).ok_or(HELP)?;
     let mut cmd = Command::new(program);
     cmd.args(argv);
@@ -312,22 +276,20 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
         None
     };
     let waited = start.elapsed();
-    let mut sample = || {
-        for volume in &mut volumes {
-            volume.sample(&mut events);
+    let sample = |volumes: &mut [Volume], events: &mut Events| {
+        for volume in volumes {
+            volume.sample(events);
         }
     };
-    sample();
-    let status = wait_for(&mut cmd, Duration::from_millis(interval), &mut sample)?;
-    sample();
+    sample(&mut volumes, &mut events);
+    events.check_start(|| summary(&volumes, 0, waited))?;
+    let status = wait_for(&mut cmd, Duration::from_millis(interval), &mut || {
+        sample(&mut volumes, &mut events)
+    })?;
+    sample(&mut volumes, &mut events);
     let code = crate::exit_code(status);
     if json {
-        events.emit(
-            json!({"event":"rba.disk_summary","exit_code":code,"peak_bytes":peak,
-            "wait_ms":waited.as_millis(),"complete":volumes.iter().all(|v|v.samples.missing==0) && discovery.as_ref().is_none_or(|d|d.complete()),
-            "discovery":discovery.as_ref().map(|d|d.summary()),
-            "volumes":volumes.iter().map(Volume::summary).collect::<Vec<_>>() })
-        );
+        events.emit(summary(&volumes, code, waited));
     } else {
         for v in volumes {
             let s = &v.samples;
