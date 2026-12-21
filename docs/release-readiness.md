@@ -1,6 +1,6 @@
 # RBA 上线检查与 AI 使用边界
 
-**本机受控使用通过，公开发布待确认。** 本轮在 Linux x86_64 上验证，命令和版本号仍为 `rba 0.1.0`。请从当前仓库构建。此前的[独立评审](pre-release-review.md)保留原文。
+**源码已公开，正式版本发布待确认。** 本轮在 Linux x86_64 上验证，命令和版本号仍为 `rba 0.1.0`。请从当前仓库构建。此前的[独立评审](pre-release-review.md)保留原文。
 
 ## 三项独立复测
 
@@ -16,7 +16,7 @@
 
 1. 照常运行指定的 Cargo 命令。快速反馈用 `rba test --affected`，预览用 `rba plan --json`。以测试退出码判断成败。`fresh` 只说明编译产物复用。交付前执行项目约定的测试与 CI。
 2. 写实现前可用 `rba reuse --find normalize --json`。需要比较多个包时运行 `rba reuse ./app_a ./app_b --json`，或用 `rba reuse --observed --json` 查询已观察的可信项目。工具仅按需读取，不执行这些包的代码，也不会自动抽取库。
-3. 先看 `scope` 和 `incomplete`。有截断时按包缩小查询。有未核实记录时，显式指定相关包。即使扫描完整也只覆盖[支持的源码范围](../README.md#查找可复用的实现)。没有匹配仍可能存在语义相同的其他实现。
+3. 先看 `scope` 和 `incomplete`。有截断时按包缩小查询。有未核实记录时，显式指定相关包。即使扫描完整也只覆盖[支持的源码范围](reference.zh-CN.md#查找可复用的实现)。没有匹配仍可能存在语义相同的其他实现。
 4. 根据 `locations` 核对调用场景、错误返回、常量、类型和 feature。独立测试中，两段逐字相同的代码读取各自包的 `crate::LIMIT`，运行结果分别为 30 和 60。只有行为契约一致，且任务允许跨项目修改时，才考虑提取公共 crate。
 5. 保留各使用方的原测试，逐一接入并重新验证。修改公共库后用 `rba consumers ./common --json` 核对已观察的使用方。可选依赖可能已声明但未编译，未接入的项目不会出现。不要据此省略项目规定的测试。
 
@@ -46,10 +46,10 @@ cargo package --locked --offline
 
 此前显式指定本机 RBA 和 sysinfo 两个包后，查重读取 20 个文件共 230,027 字节，没有跳过或截断，未命中重复组。该结果不排除同类功能采用了不同实现。
 
-## 公开发布前仍需完成
+## 正式发布前的核对项
 
-- 由项目所有者确定许可证和首个发布版本。[源码仓库](https://github.com/nikiz24/rba) 已写入 Cargo 清单。
-- 仓库中已配置 GitHub Actions 的 Linux 检查。首次推送后确认最低 Rust 版本和 stable 在远端通过，并从新生成的包安装验证。工作流无发布步骤。
+- 确定首个发布版本。当前[源码仓库](https://github.com/nikiz24/rba) 使用 [MITNC-1.0](../LICENSE)，打包时核对许可证和中英文 README。
+- 在 [GitHub Actions](https://github.com/nikiz24/rba/actions/workflows/ci.yml) 检查最低 Rust 版本和 stable 的 Linux 测试，以及从新包安装的结果。工作流只验证，不发布。
 - [客户端测试](../tests/cli/agents.rs)覆盖隔离配置、命令范围、协议和卸载。Claude Code、Gemini CLI、Copilot CLI 和 OpenCode 仍需在对应客户端做真实交互复验。
 - Windows 和 macOS 尚未完成原生运行验证。选测仍无法推断跨包 `include!`、动态文件读取和全部特性组合。公共组件发现仅提供词法候选，不能证明行为等价。
 

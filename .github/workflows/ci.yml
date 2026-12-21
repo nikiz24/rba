@@ -58,6 +58,9 @@ jobs:
           pkg=$(find target/package -maxdepth 1 -type d -name 'rba-*' -print -quit)
           test -n "$pkg"
           test ! -e "$pkg/dist"
+          for file in LICENSE README.md README.zh-CN.md; do
+            cmp "$file" "$pkg/$file"
+          done
           test -f "$pkg/src/reuse.rs"
           test -f "$pkg/tests/cli/reuse.rs"
           cargo install --path "$pkg" --locked --offline --root "$RUNNER_TEMP/rba" --target-dir "$RUNNER_TEMP/build"

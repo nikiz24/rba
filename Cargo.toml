@@ -4,9 +4,11 @@ name = "rba"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
+readme = "README.md"
+license-file = "LICENSE"
 description = "Rust Build Assistant — workspace-aware Cargo cache management and test selection"
 
-include = ["src/**", "tests/**", "docs/**", "examples/**", "README.md", "Cargo.lock", "install.sh", "LICENSE*"]
+include = ["src/**", "tests/**", "docs/**", "examples/**", "README.md", "README.zh-CN.md", "Cargo.lock", "install.sh", "LICENSE"]
 
 [dependencies]
 rustc_lexer = "0.1.0"
