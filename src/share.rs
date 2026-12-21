@@ -276,8 +276,10 @@ pub fn select(
     }
     // Cargo hashes this path for workspace members only. The same pass-through
     // program has a distinct path in every validated private slot.
-    let wrapper = slot.join("workspace-rustc");
+    // Keep the utility basename too. Some env implementations dispatch by
+    // argv[0] and reject a symlink named "workspace-rustc".
     let runner = Path::new("/usr/bin/env");
+    let wrapper = slot.join("env");
     #[cfg(unix)]
     if persist
         && wrapper

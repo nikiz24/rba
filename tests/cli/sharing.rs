@@ -51,7 +51,13 @@ fn identical_package_names_do_not_run_each_others_tests() {
             "{stdout}"
         );
         assert!(stdout.contains(&format!("\"fresh\":{warm}")), "{stdout}");
-        assert!(!s.slot(dir).join("build").exists());
+        let slot = s.slot(dir);
+        assert!(!slot.join("build").exists());
+        // Keep shared builds usable with env implementations that enforce argv[0].
+        assert_eq!(
+            fs::read_link(slot.join("env")).unwrap(),
+            Path::new("/usr/bin/env")
+        );
         assert!(shared_slot(&s).join("build").exists());
     }
     // A new failure in just one workspace must not be hidden by the pool.

@@ -55,7 +55,18 @@ fn changes_are_reported_once_per_session_and_do_not_touch_the_build() {
     assert!(repeated.get("additionalContext").is_none());
     assert_eq!(fs::read_to_string(&path).unwrap(), notice);
     let explicit = hook(&mut command, &b);
-    assert_eq!(explicit["additionalContext"], output["additionalContext"]);
+    // Parallel builds can change the free MiB between these two events.
+    // Both sessions must receive the same warning, location and advice.
+    for message in [&output, &explicit] {
+        let hint = message["additionalContext"].as_str().unwrap();
+        let (free, advice) = hint
+            .strip_prefix("Disk critical (cache ")
+            .unwrap()
+            .split_once(" MiB free). ")
+            .unwrap();
+        assert!(free.parse::<u64>().is_ok());
+        assert_eq!(advice, "Refresh 'rba storage --json'.");
+    }
     assert!(explicit.get("updatedInput").is_none());
     assert!(explicit.get("permissionDecision").is_none());
     assert!(hook(&mut command, &b).is_null());

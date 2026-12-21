@@ -198,9 +198,12 @@ fn ok(command: &mut Command) -> Output {
     let out = command.output().unwrap();
     assert!(
         out.status.success(),
-        "{command:?}\n{}\n{}",
-        text(&out.stdout),
-        text(&out.stderr)
+        "{:?} {:?} exited with {}\n{}\n{}",
+        command.get_program(),
+        command.get_args().collect::<Vec<_>>(),
+        out.status,
+        text(&out.stderr),
+        text(&out.stdout)
     );
     out
 }
