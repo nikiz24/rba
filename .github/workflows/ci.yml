@@ -32,7 +32,25 @@ jobs:
       - name: Check all targets
         run: cargo clippy --workspace --locked --offline --all-targets --all-features -- -D warnings
       - name: Run tests including rust-analyzer
-        run: cargo test --workspace --locked --offline --all-features -- --include-ignored
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/rba-tests.log"
+          if ! cargo test --workspace --locked --offline --all-features -- --include-ignored 2>&1 | tee "$log"; then
+            # Surface bounded test diagnostics in the checks view even without log access.
+            awk '
+              /^---- .* stdout ----$/ { name=$2; next }
+              /^thread .* panicked at / && name {
+                detail=$0
+                while ((getline line)>0 && line!="" && length(detail)<1200) detail=detail " " line
+                gsub(/%/, "%25", detail)
+                gsub(/\r/, "", detail)
+                print "::error title=Rust test failed::" name " - " substr(detail,1,1200)
+                name=""
+                if (++count==8) exit
+              }
+            ' "$log"
+            exit 1
+          fi
       - name: Verify package contents and install from the archive
         if: matrix.rust == 'stable'
         run: |
