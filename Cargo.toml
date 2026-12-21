@@ -1,0 +1,25 @@
+[package]
+repository = "https://github.com/nikiz24/rba"
+name = "rba"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "Rust Build Assistant — workspace-aware Cargo cache management and test selection"
+
+include = ["src/**", "tests/**", "docs/**", "examples/**", "README.md", "Cargo.lock", "install.sh", "LICENSE*"]
+
+[dependencies]
+rustc_lexer = "0.1.0"
+serde_json = "1"
+serde_core = "1"
+fs2 = "0.4.3"
+httparse = "1"
+getrandom = "0.3"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+strip = "symbols"
+opt-level = "s"
+codegen-units = 1

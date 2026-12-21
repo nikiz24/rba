@@ -1,0 +1,60 @@
+name: Rust checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ['1.91.0', stable]
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+      CARGO_BUILD_JOBS: 2
+      RUST_TEST_THREADS: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Prepare Rust and locked dependencies
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update \
+            --component rustfmt,clippy,rust-src,rust-analyzer
+          cargo fetch --locked
+      - name: Check formatting
+        if: matrix.rust == 'stable'
+        run: cargo fmt --check
+      - name: Check all targets
+        run: cargo clippy --workspace --locked --offline --all-targets --all-features -- -D warnings
+      - name: Run tests including rust-analyzer
+        run: cargo test --workspace --locked --offline --all-features -- --include-ignored
+      - name: Verify package contents and install from the archive
+        if: matrix.rust == 'stable'
+        run: |
+          cargo package --locked --offline
+          pkg=$(find target/package -maxdepth 1 -type d -name 'rba-*' -print -quit)
+          test -n "$pkg"
+          test ! -e "$pkg/dist"
+          test -f "$pkg/src/reuse.rs"
+          test -f "$pkg/tests/cli/reuse.rs"
+          cargo install --path "$pkg" --locked --offline --root "$RUNNER_TEMP/rba" --target-dir "$RUNNER_TEMP/build"
+          export PATH="$RUNNER_TEMP/rba/bin:$PATH"
+          RBA_HOME="$RUNNER_TEMP/empty-cache" rba storage --json
+          RBA_HOME="$RUNNER_TEMP/empty-cache" rba gc --aggressive --json
+          test ! -e "$RUNNER_TEMP/empty-cache"
+          rba instructions | grep -F 'rba plan --json'
+          (
+            export HOME="$RUNNER_TEMP/agent-home"
+            unset CODEX_HOME CLAUDE_CONFIG_DIR COPILOT_HOME XDG_CONFIG_HOME
+            for client in codex claude gemini copilot opencode; do
+              rba init -g "--$client" --dry-run
+            done
+            test ! -e "$HOME"
+          )
+          rba reuse "$pkg" --json
+          sh "$pkg/examples/check-sharing.sh"

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>RBA · Rust Build Assistant</title>
+<link rel="icon" href="data:,">
+<style>/*css*/</style>
+</head>
+<body>
+<header><div class="bar wrap">
+  <div class="brand"><svg viewBox="0 0 38 38" width="36" height="36" aria-hidden="true">
+    <path fill="#ff6935" d="M19 1 36 10 19 19 2 10Z"/>
+    <path fill="#ed5122" d="m2 14 17 9 17-9v6l-17 9-17-9Z"/>
+    <path fill="#b83613" d="m2 24 17 9 17-9v5l-17 9-17-9Z"/>
+  </svg>RBA</div>
+  <nav aria-label="主要功能">
+    <button data-tab="cache" aria-current="page">空间概览</button>
+    <button data-tab="sharing">共享关系</button>
+    <button data-tab="doctor">项目诊断</button>
+  </nav>
+  <div class="session"><span id="mode">正在连接</span><button id="exit" class="icon" aria-label="结束会话" title="结束会话"><i data-icon="power"></i></button></div>
+</div></header>
+<main class="wrap">
+  <div id="notice" role="alert" hidden></div>
+  <div id="loading" class="empty">正在读取本机缓存…</div>
+  <section id="app" hidden>
+    <div class="title">
+      <div><h1 id="heading">构建缓存</h1><button id="context" class="context"></button></div>
+      <div class="actions" id="tools">
+        <button id="refresh" class="btn"><i data-icon="refresh"></i>刷新</button>
+        <button id="policy" class="btn primary"><i data-icon="sliders"></i>空间策略</button>
+      </div>
+    </div>
+    <section id="cache">
+      <div class="top">
+        <article class="hero">
+          <div class="meter"><svg viewBox="-100 -100 200 200" aria-hidden="true">
+            <circle r="92" fill="none" stroke="#73797b" stroke-width="5" stroke-dasharray="1 4.78"/>
+            <circle r="78" fill="none" stroke="#42494a" stroke-width="13"/>
+            <g fill="none" stroke-width="13" transform="rotate(-90)">
+              <circle id="arc" pathLength="100" r="78" stroke="#ff814d"/>
+              <circle id="incarc" pathLength="100" r="78" stroke="#80d4c0"/>
+              <circle id="trasharc" pathLength="100" r="78" stroke="#ffcc75"/>
+            </g></svg>
+            <div><b id="pct"></b><small>预算使用率</small></div>
+          </div>
+          <div class="heroData">
+            <div class="row"><span>受管缓存</span><span class="tag" id="limitMode"></span></div>
+            <div class="metric" id="total"></div>
+            <small id="limit"></small>
+            <div class="split" id="split"></div>
+          </div>
+        </article>
+        <article class="card summary">
+          <div class="row"><span class="label"><i data-icon="broom"></i>预计可回收</span>
+            <button class="link" id="details">查看计划 <i data-icon="arrow"></i></button>
+          </div>
+          <div id="savings" class="metric"></div>
+          <div id="impact"></div>
+          <div class="row line"><span>回收后占用</span><b id="remaining"></b></div>
+          <div class="row"><span>磁盘可用</span><b id="available"></b></div>
+        </article>
+      </div>
+      <div id="warnings"></div>
+      <article class="card table">
+        <div class="row tablebar">
+          <div class="switch">
+            <button id="managed" aria-pressed="true">受管缓存 <span></span></button>
+            <button id="external" aria-pressed="false">非受管 <span></span></button>
+          </div>
+          <div class="filter">
+            <label class="search"><i data-icon="search"></i><input id="query" type="search" aria-label="搜索名称或路径" placeholder="搜索名称或路径"></label>
+            <select id="sort" aria-label="缓存排序"><option value="bytes">占用从大到小</option><option value="age_days">闲置时间最长</option><option value="selected_bytes">可回收最多</option></select>
+          </div>
+        </div>
+        <div id="list"></div>
+      </article>
+    </section>
+    <section id="sharing" hidden></section>
+    <section id="doctor" hidden></section>
+    <footer><span id="stamp"></span><span id="version"></span></footer>
+  </section>
+</main>
+<dialog id="modal" aria-labelledby="modalTitle">
+  <div class="row modalHead"><h2 id="modalTitle"></h2><button id="dismiss" class="icon" aria-label="关闭"><i data-icon="close"></i></button></div>
+  <div id="content"></div>
+</dialog>
+<div id="toast" role="status" hidden></div>
+<script type="application/json" id="snapshot"><!--snapshot--></script>
+<script>/*js*/</script>
+</body>
+</html>
