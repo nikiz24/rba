@@ -166,6 +166,7 @@ fn native_hooks_preserve_approval_and_run_the_requested_package() {
         ("gemini", "BeforeTool", "run_shell_command", "tool_input"),
     ] {
         let mut cmd = s.rba(&["hook", client]);
+        cmd.env("RBA_DISK_ALERTS", "off");
         let mut input = json!({"cwd":root,"tool_name":tool,"hook_event_name":event,"tool_input":{"command":"cargo test -p codec --locked","description":"keep","timeout":1234}});
         let out = deliver(&mut cmd, &input);
         let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -204,6 +205,33 @@ fn native_hooks_preserve_approval_and_run_the_requested_package() {
         input["tool_input"]["description"] = json!("a".repeat(110_000));
         let out = deliver(&mut cmd, &input);
         assert!(out.stdout.is_empty() || text(&out.stdout).trim() == "{}");
+    }
+}
+
+#[test]
+fn notices_on_wrapped_commands_never_rewrite_or_grant_approval() {
+    let s = Sandbox::new();
+    let root = s.workspace("alerts");
+    for (client, event, tool) in [
+        ("claude", "PreToolUse", "Bash"),
+        ("codex", "PreToolUse", "Bash"),
+        ("gemini", "AfterTool", "run_shell_command"),
+    ] {
+        let input = json!({"cwd":root,"hook_event_name":event,"tool_name":tool,
+            "tool_input":{"command":"rba cargo test","description":"keep"}});
+        let output = deliver(
+            s.rba(&["hook", client]).env("RBA_DISK_ALERTS", "always"),
+            &input,
+        );
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let hint = reply["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(hint.contains("Disk"));
+        assert_eq!(
+            reply,
+            json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":hint}})
+        );
     }
 }
 

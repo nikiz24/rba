@@ -496,6 +496,8 @@ fn cargo_still_owns_the_build_after_the_proxy_is_killed() {
     }
     child.kill().unwrap();
     child.wait().unwrap();
+    // The real build script can be smaller than 1 MiB on some toolchains.
+    sparse(&s.slot(&root).join("build/non-incremental-padding"), 2);
     let mut apply = s.rba(&["gc", "--apply", "--strict", "--json"]);
     apply.env("RBA_MAX_MIB", "1");
     let mut doctor = s.rba(&["doctor", "--json"]);
@@ -509,6 +511,7 @@ fn cargo_still_owns_the_build_after_the_proxy_is_killed() {
     assert_eq!(report(&mut doctor)["cache_busy"], false);
     assert!(busy.status.success(), "{}", text(&busy.stderr));
     let view: Value = serde_json::from_slice(&busy.stdout).unwrap();
+    assert!(view["over_budget_bytes"].as_u64().unwrap() >= MIB);
     assert_eq!(view["entries"][0]["action"], "busy", "{view}");
     assert_eq!(view["selected_bytes"], 0);
     assert!(
@@ -733,6 +736,12 @@ fn aggressive_recovery_can_act_under_budget_and_still_respects_locks() {
     let slot = s.slot(&root);
     let goal = high_goal(&s);
     let limit = goal.parse::<u64>().unwrap() * MIB;
+    let advisory = (fs2::statvfs(&s.0).unwrap().total_space() / 10).min(4096 * MIB);
+    let low = report(
+        s.rba(&["gc", "--aggressive", "--json"])
+            .env("RBA_MIN_FREE_MIB", "1"),
+    );
+    assert_eq!(low["target_free_bytes"], advisory.max(MIB));
     let normal = report(
         s.rba(&["gc", "--strict", "--json"])
             .env("RBA_MIN_FREE_MIB", &goal),
@@ -742,7 +751,7 @@ fn aggressive_recovery_can_act_under_budget_and_still_respects_locks() {
     let mut collect = s.rba(&["gc", "--aggressive", "--json"]);
     collect.env("RBA_MIN_FREE_MIB", &goal);
     let plan = report(&mut collect);
-    assert_eq!(plan["target_free_bytes"], limit);
+    assert_eq!(plan["target_free_bytes"], limit.max(advisory));
     assert_eq!(plan["over_budget_bytes"], 0);
     assert_eq!(plan["entries"][0]["action"], "would-remove");
     assert!(plan["estimated_shortfall_bytes"].as_u64().unwrap() > 0);

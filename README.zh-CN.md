@@ -108,11 +108,14 @@ rba guard --apps --peak-mib 2048 --temp-peak-mib 256 --dry-run --json
 大型构建结束前可能已经释放临时文件。想知道运行期间最低还剩多少空间，用 `observe` 包裹项目原有命令。多个 AI 可能同时启动大型构建时，再用 `guard` 协调启动。
 
 ```sh
-rba observe --json -- pnpm run build
+events=$(mktemp -d)
+rba observe --events-file "$events/web.jsonl" -- pnpm run build
 rba observe --json -- ./gradlew assembleDebug
 rba guard --peak-mib 2048 --min-free-mib 1024 --wait-secs 60 -- xcodebuild build
 rba status --json --path web/node_modules --path android/app/build
 ```
+
+AI 读取结果时，建议给 `observe` 或 `guard` 加上 `--events-file`。文件中每行只有一条 RBA JSON 事件，子命令的输出和退出码保持原样。每次运行都要在已有目录里使用新文件名，创建失败时不会启动子命令。单独使用 `--json` 时，事件仍会和构建日志共用标准错误流。
 
 示例为每个检测到的文件系统预留 **2 GiB 新增峰值**，同时保留 **1 GiB 空闲**。若其他任务已预留这部分空间，最多等待 60 秒。请按实际项目调整。Unix 上只有共用 `RBA_HOME` 的 `guard` 任务参与协调，其他进程仍能写盘。两个包装命令均不主动清理、不重定向 Cargo，外部统计目录始终只读。
 
@@ -122,7 +125,7 @@ rba status --json --path web/node_modules --path android/app/build
 - 使用 `--apps` 时，`plan` 列出建议验证项和已存在的输出路径，`status` 按需统计目录大小，`observe` 和 `guard` 加入这些目录所在的文件系统。自定义输出位置用 `--path` 补充。可运行[跨端验证示例](examples/check-apps.sh)。
 - 预检返回 0 也要查看标准输出中的 `can_start`。空间不足时为 `false`，读数不完整时为 `null` 且退出码为 2。根据 `roles`、`active_peak_bytes` 和 `shortfall_bytes` 决定是否暂缓并行任务。
 - 从实际调用目录运行 `rba doctor --json -- cargo check --manifest-path rust/Cargo.toml`。默认使用原生路径。需要私有缓存时，为诊断和 `rba cargo` 同时设置 `RBA_MANIFEST_PRIVATE=1`。显式目录覆盖、已有原生产物等情况仍可保留原生路径。
-- 子进程保留自己的输入输出。使用 `--json` 时，从标准错误流中筛选 `rba.disk_summary`，查看各卷的 `min_bytes`、`max_drop_bytes` 和 `complete`。读数包含其他进程的写入，短时尖峰可能漏采。拒绝启动时 `guard` 返回 2。其他磁盘上的输出可用 `--path DIR` 补充。
+- 从 `rba.disk_summary` 读取 `complete` 和各卷的 `min_bytes`、`max_drop_bytes`。读数包含其他进程的写入，短时尖峰可能漏采。拒绝启动时 `guard` 发出 `rba.guard_refused` 并返回 2。嵌套调用请分配不同的事件文件。预检结果只写入标准输出。
 - GC 预览中的 `selected_bytes` 表示选中文件的逻辑长度。用 `estimated_reclaimable_bytes` 查看扣除外部硬链接后的分配块估算，未知时为 `null`。回收后重新读取实际余量。
 - 缺少 Git 基线时，用 `rba plan --changes-json changes.json --json` 预览完整变更清单对应的 Rust 测试范围。保留应用和 CI 测试。用 `rba reuse --nested --find normalize --json` 查找内联模块函数和简单的 `impl` 方法。
 

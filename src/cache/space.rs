@@ -249,6 +249,8 @@ mod tests {
     fn thresholds_scale_down_and_never_relax_an_explicit_reserve() {
         assert_eq!(goal(1000 * GIB, 0), 4 * GIB);
         assert_eq!(goal(1000 * MIB, 0), 100 * MIB);
+        assert_eq!(goal(1000 * MIB, 50 * MIB), 100 * MIB);
+        assert_eq!(goal(1000 * MIB, 150 * MIB), 150 * MIB);
         assert_eq!(Pressure::at(1000 * MIB, 20 * MIB, 0), Pressure::Low);
         assert_eq!(Pressure::at(1000 * MIB, 19 * MIB, 0), Pressure::Critical);
         assert_eq!(Pressure::at(1000 * MIB, 100 * MIB, 0), Pressure::Watch);

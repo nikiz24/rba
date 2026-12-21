@@ -327,3 +327,173 @@ fn temp_override_applies_to_a_separate_device_only() {
         out["volumes"][1]["peak_bytes"]
     );
 }
+
+fn events(path: &Path) -> Vec<Value> {
+    let data = fs::read_to_string(path).unwrap();
+    assert!(data.ends_with('\n'));
+    data.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn dedicated_events_keep_child_bytes_separate_even_with_identical_event_names() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new();
+    for (index, flags) in [&["observe"][..], &["guard", "--json", "--peak-mib", "1"]]
+        .iter()
+        .enumerate()
+    {
+        let path = s.0.join(format!("output {index}.jsonl"));
+        let script =
+            r#"printf 'out\377'; printf '{"event":"rba.disk_summary"}\nprogress\376' >&2; exit 17"#;
+        let out = s
+            .rba(flags)
+            .arg("--events-file")
+            .arg(&path)
+            .args(["--", "sh", "-c", script, "private-argument"])
+            .env("UNRELATED", "private-environment")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(17));
+        assert_eq!(out.stdout, b"out\xff");
+        assert_eq!(
+            out.stderr,
+            b"{\"event\":\"rba.disk_summary\"}\nprogress\xfe"
+        );
+        let data = events(&path);
+        assert_eq!(
+            data.iter()
+                .filter(|e| e["event"] == "rba.disk_summary")
+                .count(),
+            1
+        );
+        assert_eq!(data.last().unwrap()["exit_code"], 17);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("private-argument") && !raw.contains("private-environment"));
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
+}
+
+#[test]
+fn refused_guard_and_pressure_are_recorded_only_in_the_event_file() {
+    let s = Sandbox::new();
+    let out = s
+        .rba(&[
+            "guard",
+            "--peak-mib",
+            "999999999",
+            "--events-file",
+            "refused",
+            "--",
+            "touch",
+            "started",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stderr.is_empty() && out.stdout.is_empty() && !s.0.join("started").exists());
+    let records = events(&s.0.join("refused"));
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["event"], "rba.guard_refused");
+    let out = ok(s
+        .rba(&[
+            "observe",
+            "--events-file",
+            "warnings",
+            "--min-free-mib",
+            "999999999",
+            "--",
+            "true",
+        ])
+        .env("TMPDIR", &s.0));
+    assert!(out.stderr.is_empty() && out.stdout.is_empty());
+    let records = events(&s.0.join("warnings"));
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["event"], "rba.disk_pressure");
+    assert_eq!(records[1]["event"], "rba.disk_summary");
+}
+
+#[test]
+fn nested_guards_only_receive_their_own_events() {
+    let s = Sandbox::new();
+    let out = s
+        .rba(&[
+            "guard",
+            "--peak-mib",
+            "5",
+            "--events-file",
+            "outer",
+            "--",
+            RBA,
+            "guard",
+            "--peak-mib",
+            "1",
+            "--events-file",
+            "inner",
+            "--",
+            "sh",
+            "-c",
+            "printf progress >&2; exit 13",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.stderr, b"progress");
+    assert_eq!(out.status.code(), Some(13));
+    for (name, peak) in [("inner", 1), ("outer", 5)] {
+        let records = events(&s.0.join(name));
+        let summaries: Vec<_> = records
+            .iter()
+            .filter(|e| e["event"] == "rba.disk_summary")
+            .collect();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0]["peak_bytes"], peak * 1024 * 1024);
+        assert_eq!(summaries[0]["exit_code"], 13);
+    }
+}
+
+#[test]
+fn unusable_event_channels_never_start_a_child_or_truncate_another_run() {
+    let s = Sandbox::new();
+    fs::write(s.0.join("occupied"), "keep").unwrap();
+    std::os::unix::fs::symlink("missing", s.0.join("link")).unwrap();
+    for name in [".", "missing/subdir", "occupied", "link"] {
+        let result = s
+            .rba(&[
+                "guard",
+                "--peak-mib",
+                "1",
+                "--events-file",
+                name,
+                "--",
+                "touch",
+                "started",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(text(&result.stderr).contains("cannot create events file"));
+    }
+    for opts in [
+        &["observe", "--events-file", "new", "--events-file", "second"][..],
+        &[
+            "guard",
+            "--peak-mib",
+            "1",
+            "--dry-run",
+            "--events-file",
+            "new",
+        ],
+    ] {
+        let out = s
+            .rba(opts)
+            .args(["--", "touch", "started"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
+    assert_eq!(fs::read(s.0.join("occupied")).unwrap(), b"keep");
+    for name in ["new", "second", "missing", "cache", "started"] {
+        assert!(!s.0.join(name).exists());
+    }
+}

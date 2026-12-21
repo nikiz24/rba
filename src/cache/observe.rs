@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use std::{
     env,
     ffi::OsString,
+    fs::File,
+    io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
     time::{Duration, Instant},
@@ -17,10 +19,54 @@ rba guard --peak-mib N [--temp-peak-mib N] --dry-run [--json]
 Options: --apps (detect existing local outputs), --path DIR (repeatable),
          --interval-ms 100..60000 (default 1000),
          --min-free-mib N, --json (events on stderr, child stdout untouched).
+         --events-file FILE writes only RBA JSON lines to a new file.
 Guard reserves a peak per filesystem. --temp-peak-mib sets the peak for a
 separate temporary disk. A shared disk uses the larger of the two peaks.
 Dry run prints an advisory snapshot on stdout without reserving or running.
 Observe only samples. Neither wrapper runs GC or rewrites the child command.";
+
+enum Events {
+    Human,
+    Stderr,
+    Dedicated(File),
+    Failed,
+}
+
+impl Events {
+    fn open(path: Option<&Path>, json: bool) -> Result<Self> {
+        let Some(path) = path else {
+            return Ok(if json { Self::Stderr } else { Self::Human });
+        };
+        // Create exclusively, with no inherited writer and no truncation of
+        // another run's stream. A failed open must precede admission/spawn.
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        Ok(Self::Dedicated(options.open(path).map_err(|err| {
+            format!("cannot create events file {path:?} ({err})")
+        })?))
+    }
+
+    fn emit(&mut self, event: Value) {
+        let mut line = event.to_string();
+        line.push('\n');
+        let result = match self {
+            Self::Stderr => std::io::stderr().lock().write_all(line.as_bytes()),
+            Self::Dedicated(file) => file.write_all(line.as_bytes()),
+            Self::Failed | Self::Human => return,
+        };
+        if let Err(error) = result {
+            // A full disk must not interrupt the foreground build or replace
+            // its exit status. Never mix subsequent events into child logs.
+            *self = Self::Failed;
+            let _ = writeln!(std::io::stderr(), "rba: event output incomplete ({error})");
+        }
+    }
+}
 
 #[derive(Default)]
 struct Samples {
@@ -95,7 +141,7 @@ fn volumes(base: &Path, extra: &[PathBuf], floor: u64, reserve: u64) -> Result<V
 }
 
 impl Volume {
-    fn sample(&mut self, json: bool) {
+    fn sample(&mut self, events: &mut Events) {
         let (free, threshold) = match space::stats(&self.path) {
             Ok(s) if s.total_space() > 0 => (
                 Some(s.available_space()),
@@ -116,9 +162,8 @@ impl Volume {
         };
         if self.samples.add(free, threshold) {
             let state = if self.samples.low { "low" } else { "recovered" };
-            if json {
-                eprintln!(
-                    "{}",
+            if !matches!(events, Events::Human) {
+                events.emit(
                     json!({"event":"rba.disk_pressure","state":state,"path":self.path.to_string_lossy(),
                     "available_bytes":free,"threshold_bytes":threshold})
                 );
@@ -144,6 +189,7 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
     let sep = args.iter().position(|s| s == "--").unwrap_or(args.len());
     let mut paths = Vec::new();
     let mut apps = false;
+    let mut event_path = None;
     let (mut peak, mut floor, mut wait, mut interval) = (None, None, None, None);
     let (mut json, mut dry_run, mut temp_peak) = (false, false, None);
     let command = args.get(sep + 1..);
@@ -157,6 +203,11 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
                 args.next().filter(|s| !s.is_empty()).ok_or(HELP)?,
             )),
             Some("--json") if !json => json = true,
+            Some("--events-file") if event_path.is_none() => {
+                event_path = Some(Path::new(
+                    args.next().filter(|s| !s.is_empty()).ok_or(HELP)?,
+                ));
+            }
             Some("--apps") if !apps => apps = true,
             Some("--dry-run") if guard && !dry_run => dry_run = true,
             Some("--temp-peak-mib") if guard && temp_peak.is_none() => {
@@ -173,12 +224,15 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
     if !(100..=60000).contains(&interval)
         || guard && peak.unwrap_or_default() == 0
         || temp_peak == Some(0)
-        || dry_run && wait.is_some()
+        || dry_run && (wait.is_some() || event_path.is_some())
+        || !dry_run && command.is_none_or(|c| c.is_empty() || c[0].is_empty())
     {
         return Err(HELP.into());
     }
     let base = super::root()?;
     let policy = Policy::load(&base)?;
+    let mut events = Events::open(event_path, json)?;
+    let json = json || event_path.is_some();
     let discovery = apps.then(crate::apps::Discovery::scan).transpose()?;
     if let Some(scan) = &discovery {
         paths.extend(scan.outputs.iter().cloned());
@@ -192,8 +246,7 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
                         json!({"mode":"preview","complete":false,"can_start":null,"reason":reason,"discovery":scan.summary(),"volumes":[]})
                     );
                 } else {
-                    eprintln!(
-                        "{}",
+                    events.emit(
                         json!({"event":"rba.guard_refused","started":false,"exit_code":2,"reason":reason,"discovery":scan.summary()})
                     );
                 }
@@ -247,8 +300,7 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
         ) {
             Ok(lease) => lease,
             Err(error) if json => {
-                eprintln!(
-                    "{}",
+                events.emit(
                     json!({"event":"rba.guard_refused","started":false,"exit_code":2,
                     "peak_bytes":peak,"wait_ms":start.elapsed().as_millis(),"reason":error.to_string()})
                 );
@@ -262,7 +314,7 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
     let waited = start.elapsed();
     let mut sample = || {
         for volume in &mut volumes {
-            volume.sample(json);
+            volume.sample(&mut events);
         }
     };
     sample();
@@ -270,8 +322,7 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
     sample();
     let code = crate::exit_code(status);
     if json {
-        eprintln!(
-            "{}",
+        events.emit(
             json!({"event":"rba.disk_summary","exit_code":code,"peak_bytes":peak,
             "wait_ms":waited.as_millis(),"complete":volumes.iter().all(|v|v.samples.missing==0) && discovery.as_ref().is_none_or(|d|d.complete()),
             "discovery":discovery.as_ref().map(|d|d.summary()),

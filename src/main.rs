@@ -32,6 +32,7 @@ const HELP: &str = "Rust Build Assistant — Cargo proxy for coding agents
   rba ui [--no-open | --export FILE]  launch local dashboard or save offline snapshot
   rba doctor [--json] [-- cargo ...]  predict a build route without running it
   rba observe [options] -- CMD ...   sample disk space while running any build
+  rba observe --events-file FILE -- CMD ...  isolate JSON events from child logs
   rba guard --peak-mib N [options] -- CMD ...  reserve space with other guards
   rba guard --peak-mib N --dry-run --json  check free space and active reservations
   rba status [--json [--apps] [--path DIR]...]  report usage, optional read-only directories

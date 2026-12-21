@@ -37,9 +37,11 @@ RS
 build_core() {
     triple=$1
     for pass in first repeat; do
-        rba guard --apps --peak-mib 128 --json -- rba cargo build \
+        events="$work/$triple-$pass.jsonl"
+        rba guard --apps --peak-mib 128 --events-file "$events" -- rba cargo build \
             --manifest-path core/Cargo.toml --target "$triple" --offline \
             --message-format=json > "$work/$pass.jsonl"
+        test "$(grep -Fc '"event":"rba.disk_summary"' "$events")" -eq 1
     done
     grep -F '"reason":"compiler-artifact"' "$work/repeat.jsonl" | grep -Fq '"fresh":true'
     echo "$triple reused the Rust build"
@@ -57,7 +59,8 @@ const demo = new WebAssembly.Instance(new WebAssembly.Module(bytes));
 require('node:assert/strict').equal(demo.exports.sum(20, 22), 42);
 console.log('Node called the WebAssembly export and got 42');
 JS
-    rba observe --apps --json -- node web/test.cjs
+    rba observe --apps --events-file "$work/node.jsonl" -- node web/test.cjs
+    grep -Fq '"event":"rba.disk_summary"' "$work/node.jsonl"
     ;;
 ios)
     mkdir -p ios/build ios/Sources/RustCore
