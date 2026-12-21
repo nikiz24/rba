@@ -380,3 +380,34 @@ AI 可以直接运行 `rba test --affected`。只需计划时读取 `rba plan --
 除提前停止时的实际读取量，以上对照返回相同结果。计时包含进程启动和管道读写。样本使用热文件缓存，不涵盖客户端启动、模型响应或 Cargo 编译。不同机器和项目的绝对耗时会有差异。
 
 [接入测试](../tests/cli/agents.rs)在隔离目录验证设置、预览、重复安装和卸载。对 Claude Code 和 Gemini CLI 输入模拟事件，再将改写的参数交给本机 RBA 和 Cargo，验证只执行 `codec` 的测试。新客户端尚未进行登录会话测试。
+
+## 16. 缓存回收与复测
+
+这次验证的是一个具体问题。缓存刚刚超出预算时，能否腾出空间，同时保留下一次构建能直接复用的依赖？
+
+### 降低预算后还有多少产物可用
+
+在 Linux x86_64 上使用 Rust 和 Cargo 1.100.1、两个构建任务。用 [RBA 源码快照](https://github.com/nikiz24/rba/tree/8af0d26017a5955e8a07aafa91c56357e971829df888b10a729e4e6ac1468bd0) 解包出一次性副本，使用空的临时 `RBA_HOME`、已下载的依赖和默认构建布局。设置 `RBA_AUTO_GC=0`，避免后台维护影响手动测量。记录的是受管目录内文件的逻辑大小，排除下载缓存和项目 `target/`。本次只构建测试程序，没有执行测试。
+
+| 步骤 | 受管缓存 | Cargo 复用的编译产物 |
+| --- | ---: | ---: |
+| 首次运行 `rba cargo test --locked --offline --no-run --message-format=json` | 138.8 MiB | 0 / 21 |
+| `RBA_MAX_MIB=96 rba gc --strict` 预览 | 138.8 MiB | 未构建 |
+| 确认只选中临时目录里的 `debug/incremental` 后，在临时环境给上条命令加 `--apply` | 83.3 MiB | 未构建 |
+| 源码不变，重新构建相同的测试程序 | 83.3 MiB | 21 / 21 |
+
+`rba status --json` 的 `managed_bytes` 从 145,505,500 降到 87,295,186。按 Cargo JSON 中 `reason=compiler-artifact` 的 `fresh` 统计复用情况。释放了约 55.5 MiB 后，这次无改动构建没有重编任何单元。
+
+96 MiB 是针对这个样本选择的临时预算。若预算低到清掉所有增量数据仍无法达标，RBA 可能回收整个闲置构建目录。下一次修改源码也可能增加编译时间，见[再次编辑的成本](#再次编辑的成本)。
+
+### 一次改动影响多少包
+
+在临时 Git 仓库中建立四个包，`cli` 依赖 `service`，`service` 依赖 `codec`，`other` 独立。每个包都有一个以包名区分的单元测试。生成锁文件并提交基线，每轮只给一个文件追加一个换行，分别运行 `rba plan`、`rba plan --json`、`rba test --affected`，核对实际通过的测试，再恢复该文件。
+
+| 改动 | 实际运行测试的包 |
+| --- | --- |
+| `cli/src/lib.rs` | `cli` |
+| `codec/src/lib.rs` | `cli`、`codec`、`service` |
+| `Cargo.lock` | 全部四个包 |
+
+显式运行 `rba cargo test --workspace --locked` 也通过了四个包的测试。选测决定运行哪些包的测试。即使只测 `cli`，Cargo 仍可能需要编译它的依赖。这个样本没有测量提速倍数。

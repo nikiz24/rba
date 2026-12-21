@@ -1,73 +1,109 @@
 # RBA · Rust Build Assistant
 
 [![Rust checks](https://github.com/nikiz24/rba/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nikiz24/rba/actions/workflows/ci.yml)
-[简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Agent setup](#agent-setup) · [For coding agents](#for-coding-agents) · [MITNC-1.0](#license)
+[简体中文](README.zh-CN.md) · [Setup](#set-up-once) · [Daily workflow](#daily-workflow) · [Disk space](#disk-space) · [Sharing demo](#sharing-demo) · [MITNC-1.0](#license)
 
-**RBA uses your Git changes to select Rust packages to test and automatically reclaims space from idle builds.** You and your coding agent can reuse build artifacts across sessions without a daemon or per-project setup.
+**Give your Rust projects one cache budget and your coding agent a test plan for each edit.**
 
-Edit `codec` in a workspace where `cli` depends on `service` and `service` depends on `codec`. RBA selects all three and skips the unrelated fourth crate.
+Cargo already knows what needs rebuilding. RBA manages which caches to keep across repos, so you can stop reminding your agent to clean up. It also uses your Git changes to select tests and can share compiled dependencies between trusted projects. No daemon or per-project setup.
 
-```console
-$ rba plan
-rba: vs HEAD, changed codec + transitive consumers (default features)
-cargo test -p cli -p codec -p service
-```
+| Problem | How RBA helps | Local example |
+| --- | --- | --- |
+| Running out of space | Trims incremental files first when that meets the budget | [RBA’s cache](docs/local-trial.md#16-缓存回收与复测) shrank **138.8 → 83.3 MiB** under a 96 MiB test budget. Cargo reused all 21 artifacts on an unchanged rebuild. |
+| Full test runs after every edit | Selects changed packages and their dependents on request | In a [four-package workspace](#daily-workflow), a CLI edit selected **1 package** and a library edit selected **3**. |
+| Compiling the same library in two repos | Shares compatible builds when you opt in | [Two apps](docs/local-trial.md#7-跨项目复用) used **87.66 MiB separately → 52.94 MiB shared**. |
 
-`rba plan` compares the working tree with `HEAD` and previews the test command. **`rba test --affected` runs it.** If RBA cannot determine the impact, it selects the whole workspace. An explicit `cargo test --workspace` always keeps its scope.
+You’ll see the most benefit with several repos or a multi-package workspace. For one crate with an existing `target/` and ample disk space, plain Cargo may be enough.
 
-## Quick start
+## Set up once
 
-Tested on Linux with Rust and Cargo 1.91+. Use Git with SHA-256 repository support to clone the source.
+Use Rust and Cargo 1.91+ and Git with SHA-256 repository support. Tested on Linux. For **Codex**, install the CLI and user-level hooks together. For CLI only, replace the last line with `./install.sh --cli`.
 
 ```sh
 git clone https://github.com/nikiz24/rba.git
 cd rba
-./install.sh --cli
-rba --version
+./install.sh --codex
 ```
 
-Keep Cargo’s bin directory on your `PATH`. The `--cli` flag leaves agent settings unchanged. For a one-step Codex setup, use `./install.sh --codex` instead.
+Review the hooks in Codex and start a new session. Keep using `cargo check` and `cargo test`. RBA handles cache maintenance automatically and works with the standard [RTK](https://github.com/rtk-ai/rtk) hook. **Only an explicit request for affected tests changes the test scope.**
 
-Run [the demo](examples/check-sharing.sh) from this checkout to verify that a second project reuses a dependency. It uses temporary projects and leaves your sharing settings untouched.
+<details>
+<summary>Claude Code, Gemini CLI, Copilot CLI, OpenCode, and existing installations</summary>
+
+Once the CLI is on `PATH`, choose one command per client. Add `--dry-run` to preview an `rba init` change or `--uninstall` to undo it.
+
+| Client | Setup | Integration |
+| --- | --- | --- |
+| Codex | `rba init -g --codex` | Automatic hooks, optional RTK |
+| Claude Code | `rba init -g --claude` | Bash hook, client controls approval |
+| Gemini CLI | `rba init -g --gemini` | Shell hook and disk alerts |
+| GitHub Copilot CLI | `rba init -g --copilot` | User instructions |
+| OpenCode | `rba init -g --opencode` | User-level `AGENTS.md` |
+| Other agents | `rba instructions` | Prints instructions to copy |
+
+</details>
+
+## Daily workflow
+
+Start with the defaults. In your Rust project, `rba doctor -- cargo check` predicts the build location. RBA manages `private` and `shared` caches. A `native` route keeps Cargo’s existing layout.
+
+**Give your agent a task** like this in a workspace with a `codec` package and a lockfile.
+
+> Fix the parser in `codec`. Run `rba test --affected` as you edit. Before handing back, run `cargo test --workspace --locked` and report any failures. Leave routine cache cleanup to RBA.
+
+**From a terminal**, run these commands at the corresponding stages.
+
+```sh
+rba cargo check                     # While editing
+rba test --affected                 # After a change
+rba cargo test --workspace --locked # Before handoff, if required by this repo
+```
+
+**Preview the selection** with `rba plan`. For a workspace with `cli → service → codec` and one independent package, each change below is relative to `HEAD`.
+
+| Changed file | `rba plan` previews |
+| --- | --- |
+| `cli/src/lib.rs` | `cargo test -p cli` |
+| `codec/src/lib.rs` | `cargo test -p cli -p codec -p service` |
+| `Cargo.lock` | `cargo test --workspace` |
+
+To include committed branch changes, run `rba test --affected --base origin/main`. Selection uses default features and falls back to the workspace when scope is unclear. Keep the project’s required CI checks.
+
+<details>
+<summary>For agents and scripts</summary>
+
+- Read `rba plan --json` for the command and reason. With `scope=workspace`, null package lists mean run all.
+- Check the exit code for success. `fresh` counts reused build artifacts. Tests still run.
+- Before writing a helper, run `rba reuse --find normalize --json` in the package directory. Replace `normalize` with the name you need and review the matches.
+
+</details>
+
+## Disk space
+
+The default target is **20 GiB across managed builds**. Caches expire after 14 idle days. Maintenance runs after builds and protects active work. Existing native `target/` directories and Cargo downloads stay outside RBA cleanup.
+
+| Goal | Recommended action |
+| --- | --- |
+| Check pressure during a session | `rba storage --json` reads free space without scanning caches. Hooks report pressure changes automatically. |
+| See what takes space | `rba status` shows usage. `rba ui` opens a local dashboard in Chinese. |
+| Review a cleanup | `rba gc --json` previews the plan. Get approval before manual deletion with `rba gc --apply`. |
+| Try a smaller budget | `RBA_MAX_MIB=4096 rba gc --strict` previews a 4 GiB budget without saving or deleting anything. |
+
+If that preview looks right, `rba storage --strict --max-mib 4096` saves the policy. Strict mode can evict recent caches after a build. Usage can temporarily exceed the budget. Restore defaults with `rba storage --reset`.
+
+## Sharing demo
+
+Run this [offline comparison](examples/check-sharing.sh) from the RBA checkout. It creates temporary projects, runs each app’s own test and checks Cargo’s `fresh` flag. Your settings stay unchanged.
 
 ```console
 $ sh examples/check-sharing.sh
-...
-PASS  app_b reused common
+private  app_a  built common
+private  app_b  built common
+shared   app_a  built common
+shared   app_b  reused common
 ```
 
-In your own Rust project, try `rba doctor -- cargo check` to see where artifacts would go, then `rba cargo check` to build. Use `rba bypass cargo check` to compare with Cargo directly.
-
-## Agent setup
-
-Choose one command per client. For `rba init`, add `--dry-run` to preview the user-level change or `--uninstall` to undo it.
-
-| Client | Setup | What happens |
-| --- | --- | --- |
-| Codex | `rba init -g --codex` | Wraps simple Cargo commands, including through the standard [RTK](https://github.com/rtk-ai/rtk) hook |
-| Claude Code | `rba init -g --claude` | Wraps Cargo in Bash and leaves approval to the client |
-| Gemini CLI | `rba init -g --gemini` | Wraps Cargo in the shell and reports disk pressure after builds |
-| GitHub Copilot CLI | `rba init -g --copilot` | Adds instructions for the agent to call RBA |
-| OpenCode | `rba init -g --opencode` | Adds instructions to the user’s `AGENTS.md` |
-| Other shell agents | `rba instructions` | Prints instructions to copy into your agent |
-
-Review the hooks in your client and start a new session. Hooks recognize simple Cargo commands such as `cargo check` and `cargo test -p api`. Use `rba cargo` explicitly in scripts or when RTK skips a command.
-
-## For coding agents
-
-| Task | Command | How to use the result |
-| --- | --- | --- |
-| Preview local tests | `rba plan --json` | Read `reason` and `command`. With `scope=workspace`, null package lists mean **run all**. |
-| Iterate on a change | `rba test --affected` | Check the exit code. `fresh` counts reused build artifacts. Tests still run. |
-| Follow a requested test scope | `rba cargo test --workspace --locked` | Preserve the caller’s flags and run the project’s required CI checks. |
-| Find existing code | `rba reuse --find normalize --json` | Review matching functions before extracting a shared helper. |
-| Check free space | `rba storage --json` | Read `pressure`. Preview cleanup with `rba gc --json` and ask before applying it. |
-
-## Disk use and sharing
-
-- **Default policy** · RBA targets 20 GiB of managed caches and expires builds idle for 14 days. Active builds are protected. Existing native `target/` directories and Cargo downloads stay outside RBA cleanup.
-- **Small disks** · Check usage with `rba status`. Open `rba ui` (in Chinese) to preview a stricter budget and set a free-space reserve. A build can temporarily exceed the budget.
-- **Multiple projects** · Sharing is off by default. Use `rba share --root /path/to/trusted-projects` only for mutually trusted projects on the same machine. Eligible new builds can reuse dependencies. Run `rba share --off` to disable sharing.
+Sharing is **off by default**. To opt in, run `rba share --root /path/to/trusted-projects` before the first build. Only group mutually trusted projects on one machine. Eligible new projects can share dependencies. Existing private or native builds keep their layout. Disable with `rba share --off`.
 
 Chinese guides · [Setup and removal](docs/getting-started.md) · [Reference](docs/reference.zh-CN.md) · [Measurements](docs/local-trial.md) · [Compatibility](docs/github-compatibility.md)
 

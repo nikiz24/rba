@@ -67,13 +67,13 @@ rba init -g --opencode --dry-run
 
 ### 验证安装
 
-在 RBA 源码目录运行以下示例。它用临时的 Cargo 和 RBA 目录创建两个应用和一个公共库，离线验证第二个应用是否复用公共库。示例退出时清掉临时文件，保留用户的共享设置。
+在 RBA 源码目录运行以下示例。脚本离线创建两组相同的应用和公共库，一组保留默认的私有缓存，一组启用共享。两组都从空缓存开始。退出时清理临时文件，保留用户设置。
 
 ```sh
 sh examples/check-sharing.sh
 ```
 
-预期看到 `PASS  app_b reused common`，随后输出的 `consumers` 包含 `app_a` 和 `app_b`。示例只验证本机 CLI 和 Cargo 的复用路径。Codex 的自动改写需要单独验证，见第 5 节。
+查看 `app_b` 两行。私有模式是 `built common`，共享模式是 `reused common`。脚本核对 Cargo 的 `fresh` 标记，并确认每个应用运行了自己的测试。成功后显示 `PASS  app_b reused common`，随后输出的 `consumers` 包含 `app_a` 和 `app_b`。Codex 自动改写的验证方法见第 5 节。
 
 ## 2. 让本机多个项目共享
 
