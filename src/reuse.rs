@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "usage: rba reuse [DIR ...] [--observed] [--find NAME] [--json]";
+const USAGE: &str = "usage: rba reuse [DIR ...] [--observed] [--nested] [--find NAME] [--json]";
 const MAX_BYTES: usize = 4 << 20;
 const MAX_FILE: usize = 256 << 10;
 const MAX_FILES: usize = 256;
@@ -26,11 +26,18 @@ struct Location {
     name: String,
     line: usize,
     end_line: usize,
+    module: Option<String>,
+    receiver: Option<String>,
 }
 
 impl Location {
     fn json(self, paths: &[PathBuf]) -> Value {
-        json!({"path":paths[self.file],"name":self.name,"line":self.line,"end_line":self.end_line})
+        let mut out = json!({"path":paths[self.file],"name":self.name,"line":self.line,"end_line":self.end_line});
+        if self.module.is_some() {
+            out["module"] = json!(self.module);
+            out["receiver"] = json!(self.receiver);
+        }
+        out
     }
 }
 
@@ -40,10 +47,12 @@ struct Group {
     locations: Vec<Location>,
 }
 
-// Only top-level named functions. Keep literal contents and token boundaries,
+// Keep literal contents and token boundaries,
 // omit the function's own name to catch copies that have been renamed.
 #[derive(Default)]
 struct Scan {
+    nested: bool,
+    skipped_scopes: usize,
     paths: Vec<PathBuf>,
     bytes: usize,
     entries: usize,
@@ -52,6 +61,43 @@ struct Scan {
     limited: bool,
     groups: BTreeMap<Vec<u8>, Group>,
     matches: Vec<Location>,
+}
+
+// Retain only identifiers from simple item headers. Never print an impl's
+// full signature, comments, generic arguments, constraints or source body.
+enum Scope<'a> {
+    Module(&'a str),
+    Impl(&'a str),
+}
+
+fn scope<'a>(header: &[(&'a str, K)]) -> Option<Scope<'a>> {
+    let ident = |s: &str, k: K| matches!(k, K::Ident | K::RawIdent) && s.len() <= 128;
+    if let [("mod", _), (name, k)] = header
+        && ident(name, *k)
+    {
+        return Some(Scope::Module(name));
+    }
+    if header.first()?.0 != "impl" {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut name = None;
+    for &(word, kind) in &header[1..] {
+        match word {
+            "<" => depth += 1,
+            ">" => depth = depth.checked_sub(1)?,
+            _ if depth > 0 => (),
+            "for" => name = None,
+            "where" => break,
+            ":" => (),
+            _ if ident(word, kind) => name = Some(word),
+            _ => return None,
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    name.map(Scope::Impl)
 }
 
 impl Scan {
@@ -63,6 +109,8 @@ impl Scan {
         }
         let (mut offset, mut line) = (0, 1);
         let mut stack = Vec::new();
+        let mut scopes = Vec::new();
+        let mut header = Vec::new();
         let mut pending = None;
         let mut function = None;
         let mut key = Vec::new();
@@ -94,10 +142,33 @@ impl Scan {
                 in_body = false;
                 continue;
             }
-            if stack.is_empty() {
+            if stack.len() == scopes.len() {
                 if function.is_none() {
                     attribute = before == "#" && token.kind == K::OpenBracket;
-                    if word == "fn" {
+                    if self.nested {
+                        if !header.is_empty() {
+                            match token.kind {
+                                K::OpenBrace => {
+                                    if scopes.len() < 12
+                                        && header.len() <= 128
+                                        && let Some(item) = scope(&header)
+                                    {
+                                        scopes.push(item);
+                                    } else {
+                                        self.skipped += 1;
+                                        self.skipped_scopes += 1;
+                                    }
+                                    header.clear();
+                                }
+                                K::Semi => header.clear(),
+                                _ if header.len() <= 128 => header.push((word, token.kind)),
+                                _ => (),
+                            }
+                        } else if matches!(word, "mod" | "impl") {
+                            header.push((word, token.kind));
+                        }
+                    }
+                    if word == "fn" && header.is_empty() {
                         pending = Some(here);
                         key.clear();
                         key.append(&mut qualifiers);
@@ -126,7 +197,10 @@ impl Scan {
                         in_body = true;
                     }
                 }
-            } else if attribute && stack.len() == 1 && matches!(word, "test" | "bench") {
+            } else if attribute
+                && stack.len() == scopes.len() + 1
+                && matches!(word, "test" | "bench")
+            {
                 // Keep named test entry points searchable, but never suggest
                 // factoring matching assertions into production code.
                 test = true;
@@ -152,7 +226,12 @@ impl Scan {
                 }
                 _ => (),
             }
-            if stack.is_empty()
+            if stack.len() < scopes.len() {
+                scopes.pop();
+                header.clear();
+                test = false;
+            }
+            if stack.len() == scopes.len()
                 && token.kind == K::CloseBrace
                 && let Some((name, start, test)) = function.take()
             {
@@ -173,6 +252,20 @@ impl Scan {
                     name: name.to_owned(),
                     line: start,
                     end_line: here,
+                    module: self.nested.then(|| {
+                        scopes
+                            .iter()
+                            .filter_map(|s| match s {
+                                Scope::Module(m) => Some(*m),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("::")
+                    }),
+                    receiver: scopes.iter().find_map(|s| match s {
+                        Scope::Impl(name) => Some(name.to_string()),
+                        _ => None,
+                    }),
                 };
                 if let Some(query) = find {
                     if name.contains(query) {
@@ -294,17 +387,18 @@ fn package(path: &Path) -> Result<PathBuf> {
 pub fn run(args: &[&str]) -> Result<()> {
     if matches!(args, ["-h" | "--help"]) {
         println!(
-            "{USAGE}\nSearch file-level functions under src. Review context and behavior before extracting shared code.\n--find NAME searches names instead of grouping copies. --observed adds verified local projects and path dependencies."
+            "{USAGE}\nSearch file-level functions under src. Add --nested for inline modules and impl methods. Review context and behavior before extracting shared code.\n--find NAME searches names instead of grouping copies. --observed adds verified local projects and path dependencies."
         );
         return Ok(());
     }
-    let (mut observed, mut json) = (false, false);
+    let (mut observed, mut json, mut nested) = (false, false, false);
     let mut find = None;
     let mut roots = BTreeSet::new();
     let mut options = args.iter();
     while let Some(&arg) = options.next() {
         match arg {
             "--observed" if !observed => observed = true,
+            "--nested" if !nested => nested = true,
             "--json" if !json => json = true,
             "--find" if find.is_none() => {
                 let query = *options.next().ok_or(USAGE)?;
@@ -339,7 +433,10 @@ pub fn run(args: &[&str]) -> Result<()> {
         )?);
     }
 
-    let mut scan = Scan::default();
+    let mut scan = Scan {
+        nested,
+        ..Scan::default()
+    };
     let mut visited = 0;
     for root in roots.iter().take(MAX_ROOTS) {
         if scan.limited {
@@ -386,13 +483,30 @@ pub fn run(args: &[&str]) -> Result<()> {
     };
     truncated |= scan.limited;
     let mut report = json!({
-        "mode":mode,"scope":"file_level_functions_in_src","observed":observed,
+        "mode":mode,"scope":if nested {"functions_and_methods_in_src"}else{"file_level_functions_in_src"},"observed":observed,
         "projects_visited":visited,"unverified_projects":unverified,
         "files_read":scan.paths.len(),"bytes_read":scan.bytes,"skipped":scan.skipped,
         "truncated":truncated,"review_required":true,
         "incomplete":truncated || unverified > 0 || scan.skipped > 0 || scan.paths.is_empty(),
         "results":results
     });
+    if nested {
+        report["skipped_scopes"] = json!(scan.skipped_scopes);
+        let mut reasons = Vec::new();
+        if scan.skipped_scopes > 0 {
+            reasons.push("unsupported_or_deep_scope");
+        }
+        if scan.skipped > scan.skipped_scopes {
+            reasons.push("unreadable_oversized_or_ambiguous_source");
+        }
+        if scan.limited {
+            reasons.push("scan_or_match_limit");
+        }
+        if truncated && !scan.limited {
+            reasons.push("output_limit");
+        }
+        report["limitations"] = json!(reasons);
+    }
     if scan.paths.is_empty() {
         report["hint"] = json!(
             "Pass package directories containing Cargo.toml and src, including individual workspace members."
@@ -411,7 +525,15 @@ pub fn run(args: &[&str]) -> Result<()> {
         if let Some(hint) = report["hint"].as_str() {
             println!("{hint}");
         }
-        let show = |v: &Value| println!("  {}:{}  {}", v["path"], v["line"], v["name"]);
+        let show = |v: &Value| {
+            let name = ["module", "receiver", "name"]
+                .iter()
+                .filter_map(|&field| v[field].as_str())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("::");
+            println!("  {}:{}  {name}", v["path"], v["line"]);
+        };
         for result in &results {
             if let Some(locations) = result["locations"].as_array() {
                 println!("{} matching functions", result["count"]);

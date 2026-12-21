@@ -74,7 +74,7 @@ impl Server {
         .unwrap();
     }
 
-    fn wait_for(&mut self, predicate: impl Fn(&Value) -> bool) {
+    fn wait_for(&mut self, mut predicate: impl FnMut(&Value) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let value = self
@@ -120,7 +120,7 @@ fn rust_analyzer_reports_and_clears_type_errors() {
     server.send(json!({"id":1,"method":"initialize","params":{
         "processId":std::process::id(),"rootUri":uri(&dir),
         "workspaceFolders":[{"uri":uri(&dir),"name":"editor"}],
-        "capabilities":{"workspace":{"workspaceFolders":true},"textDocument":{"publishDiagnostics":{"relatedInformation":true}}},
+        "capabilities":{"window":{"workDoneProgress":true},"workspace":{"workspaceFolders":true},"textDocument":{"publishDiagnostics":{"relatedInformation":true}}},
         "initializationOptions":config
     }}));
     server.wait_for(|m| m["id"] == 1 && m.get("result").is_some());
@@ -142,7 +142,22 @@ fn rust_analyzer_reports_and_clears_type_errors() {
     fs::write(&file, VALID).unwrap();
     server.send(json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":source,"version":2},"contentChanges":[{"text":VALID}]}}));
     server.send(save);
-    server.wait_for(|m| diagnostic(m) && m["params"]["diagnostics"] == json!([]));
+    // rust-analyzer can clear diagnostics as soon as the first target
+    // succeeds. Shutting down then cancels the remaining --all-targets work.
+    let (mut cleared, mut started, mut finished) = (false, false, false);
+    server.wait_for(|m| {
+        cleared |= diagnostic(m) && m["params"]["diagnostics"] == json!([]);
+        if m["method"] == "$/progress"
+            && m["params"]["token"]
+                .as_str()
+                .is_some_and(|t| t.contains("/flycheck/"))
+        {
+            let kind = &m["params"]["value"]["kind"];
+            started |= kind == "begin";
+            finished |= started && kind == "end";
+        }
+        cleared && finished
+    });
     server.send(json!({"id":2,"method":"shutdown","params":null}));
     server.wait_for(|m| m["id"] == 2);
     server.send(json!({"method":"exit","params":null}));

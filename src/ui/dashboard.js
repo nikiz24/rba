@@ -189,7 +189,7 @@ function showItem(item) {
     bits.push(
       pair('增量数据', fmt(item.incremental_bytes)),
       pair('计划动作', actions[item.action]),
-      pair('可回收', fmt(item.selected_bytes)),
+      pair('选中逻辑大小', fmt(item.selected_bytes)),
       pair('所属路径', item.owner.replace(/^shared:/, ''), 'path'),
     );
   } else {
@@ -260,8 +260,8 @@ function showRows() {
   }
   const head = div('grid cols');
   (external
-    ? ['目录', '占用空间', '管理方', '计划动作', '可回收', '']
-    : ['项目 / 共享组', '缓存占用', '闲置时间', '计划动作', '可回收', '']
+    ? ['目录', '占用空间', '管理方', '计划动作', '选中大小', '']
+    : ['项目 / 共享组', '缓存占用', '闲置时间', '计划动作', '选中大小', '']
   ).forEach((t, i) => head.append(span(i === 4 ? 'right' : '', t)));
   list.append(head);
   const max = rows.reduce((n, x) => Math.max(n, x.bytes || 0), 1);
@@ -436,12 +436,12 @@ function render() {
       ? '已超出 ' + fmt(r.over_budget_bytes)
       : '剩余 ' + fmt(r.budget_bytes - r.managed_bytes));
   metric('total', r.managed_bytes);
-  metric('savings', r.selected_bytes);
+  metric('savings', r.estimated_reclaimable_bytes);
   $('remaining').textContent = fmt(r.remaining_bytes);
   $('available').textContent = fmt(r.available_bytes);
   const count = r.entries.filter((x) => x.selected_bytes > 0).length;
   $('impact').textContent = count
-    ? '涉及 ' + count + ' 个缓存目录，按逻辑大小估算'
+    ? '涉及 ' + count + ' 个缓存目录，选中逻辑大小 ' + fmt(r.selected_bytes)
     : r.over_budget_bytes || !r.complete
       ? '暂无可回收项'
       : '按当前策略，无需回收';
@@ -484,7 +484,8 @@ function render() {
 function plan(report, showCommand) {
   const b = div('');
   b.append(
-    pair('预计可回收', fmt(report.selected_bytes)),
+    pair('预计可回收', fmt(report.estimated_reclaimable_bytes)),
+    pair('选中逻辑大小', fmt(report.selected_bytes)),
     pair('回收后占用', fmt(report.remaining_bytes)),
   );
   if (report.remaining_over_budget_bytes)

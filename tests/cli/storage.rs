@@ -781,7 +781,7 @@ fn sparse_incremental_estimate_cannot_hide_a_deficit_or_trigger_extra_evictions(
     let goal = high_goal(&s);
     let mut cmd = s.rba(&["gc", "--json", "--min-free-mib", &goal, "--aggressive"]);
     let plan = report(&mut cmd);
-    assert_eq!(plan["estimated_shortfall_bytes"], 0);
+    assert!(plan["estimated_shortfall_bytes"].as_u64().unwrap() > 0);
     assert_eq!(plan["entries"][0]["action"], "would-trim");
     assert!(sparse_file.exists());
     let out = cmd.arg("--apply").output().unwrap();
@@ -871,4 +871,84 @@ fn inaccessible_location_is_not_reported_as_healthy() {
         Value::Null
     );
     assert_ne!(info["pressure"], "ok");
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_deducts_links_outside_selection_and_counts_internal_links_once() {
+    use std::os::unix::fs::MetadataExt;
+    let s = Sandbox::new();
+    let root = s.workspace("mobile");
+    ok(&mut check(&s, &root));
+    let slot = s.slot(&root);
+    let build = slot.join("build");
+    fs::remove_dir_all(&build).unwrap();
+    fs::create_dir(&build).unwrap();
+    let artifact = build.join("libcore.a");
+    fs::write(&artifact, vec![1u8; 2 * MIB as usize]).unwrap();
+    fs::hard_link(&artifact, root.join("final.a")).unwrap();
+    let cache = build.join("cached");
+    fs::write(&cache, vec![3u8; 16384]).unwrap();
+    fs::hard_link(&cache, build.join("cached-copy")).unwrap();
+    let allocated = cache.metadata().unwrap().blocks() * 512;
+    let linked = artifact.metadata().unwrap().blocks() * 512;
+    age(&slot.join("workspace"), 30);
+    let preview = report(&mut s.rba(&["gc", "--json"]));
+    assert_eq!(preview["selected_bytes"], 2 * MIB + 2 * 16384);
+    assert_eq!(preview["selected_allocated_bytes"], allocated + linked);
+    assert_eq!(preview["retained_hardlink_bytes"], linked);
+    assert_eq!(preview["estimated_reclaimable_bytes"], allocated);
+    ok(&mut s.rba(&["gc", "--apply"]));
+    assert_eq!(root.join("final.a").metadata().unwrap().len(), 2 * MIB);
+}
+
+#[cfg(unix)]
+#[test]
+fn status_unions_external_paths_skips_symlinks_and_cannot_grant_gc() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let s = Sandbox::new();
+    let sub = s.0.join("web/node_modules");
+    fs::create_dir_all(&sub).unwrap();
+    let module = sub.join("module.js");
+    fs::write(&module, vec![4u8; 8192]).unwrap();
+    fs::hard_link(&module, s.0.join("web/store")).unwrap();
+    symlink(&s.0, sub.join("escape")).unwrap();
+    let out = report(&mut s.rba(&[
+        "status",
+        "--json",
+        "--path",
+        "web/node_modules",
+        "--path",
+        "web",
+        "--path",
+        "./web",
+    ]));
+    assert_eq!(out["complete"], true, "{out}");
+    assert_eq!(out["read_only"].as_array().unwrap().len(), 2);
+    assert_eq!(out["usage"]["logical_bytes"], 16384);
+    assert_eq!(
+        out["usage"]["allocated_bytes"],
+        module.metadata().unwrap().blocks() * 512
+    );
+    assert_eq!(out["managed_bytes"], 0);
+    let out = report(&mut s.rba(&[
+        "status",
+        "--json",
+        "--path",
+        "web/node_modules/escape/web",
+        "--path",
+        "missing",
+    ]));
+    assert_eq!(out["complete"], false);
+    assert_eq!(out["usage"]["errors"].as_array().unwrap().len(), 2);
+    assert!(out["usage"]["allocated_bytes"].is_null());
+    assert!(
+        !s.rba(&["gc", "--apply", "--path", "web"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!s.0.join("cache").exists());
+    assert_eq!(fs::read_dir(sub).unwrap().count(), 2);
 }

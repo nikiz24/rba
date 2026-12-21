@@ -70,7 +70,28 @@ AI 发出 cargo test --workspace
 
 自定义 RTK 条目与 RBA 链同时存在且无法确认归属时，初始化或卸载会保留原配置并退出，先核对自定义项。卸载时先执行 `rba init -g --codex --uninstall`，再执行 `cargo uninstall rba`。这会移除 RBA 钩子并恢复由它接管的标准 RTK 条目，保留缓存。自定义钩子、其他配置来源或后续重装 RTK 时，先检查预览，避免重复接管。
 
+### 在混合仓库中指定清单
+
+从应用脚本原来的工作目录运行诊断，无需切换到 Rust 子目录。Cargo 在这两个位置读取的配置可能不同。
+
+```sh
+rba doctor --json -- cargo check --manifest-path "./Rust Core/Cargo.toml"
+RBA_MANIFEST_PRIVATE=1 rba doctor --json -- cargo check --manifest-path "./Rust Core/Cargo.toml"
+RBA_MANIFEST_PRIVATE=1 rba cargo check --manifest-path "./Rust Core/Cargo.toml"
+```
+
+默认返回 `route=native`、`reason_code=explicit_manifest_path`。能通过离线元数据确认时给出 `workspace`、`target` 和 `build_dir`。私有模式需要显式使用 `rba cargo`，不会扩大共享信任范围或改变钩子规则。即使开启，存在显式输出目录、冲突选项、无法确认的路径或非标准布局时仍沿用原生入口。无法解析时查看 `reason_code`，不要据此猜测目录。参数分隔符 `--` 后的路径属于被调用程序。
+
 ## 哪些测试值得跑
+
+缺少 Git 基线时，可在 Rust 工作区内传入完整的相对路径数组，重命名同时提供旧路径与新路径。例如
+
+```sh
+printf '%s\n' '["codec/src/old.rs","codec/src/new.rs"]' | rba plan --changes-json - --json
+rba plan --changes-json changes.json --json
+```
+
+路径相对 **Cargo 工作区根目录**，最多 1 MiB、16,384 条路径。输出 `change_source=explicit` 或 `git`。空清单、解析失败、越界、归属不明、共享输入或依赖特性有歧义时回退到全工作区。RBA 无法证明清单完整。该选项仅供预览，不能与 `--base` 或 `test --affected` 合用。不要从清单中丢弃会影响绑定或构建脚本的输入。Cargo 计划不覆盖 Swift、Kotlin 或前端测试。
 
 假设工作区有四个包，`cli` 调用 `service`，`service` 调用 `codec`，另有独立的 `other`。
 
@@ -121,7 +142,8 @@ rba reuse --observed --json
 ```
 
 - 不传目录时只看最近的 `Cargo.toml` 同级的 `src/`。虚拟工作区请显式传入成员包目录。`--observed` 加入可信目录内已有有效依赖记录的项目及本地路径依赖。不会搜索整个可信目录、启动 Cargo、写入索引或修改项目。
-- 只查文件顶层具名函数，跳过 `main`、方法、内联模块和宏展开。`--find` 按名称区分大小写查子串。分组模式忽略函数名、可见性、注释、排版和外部属性，保留参数、返回类型、限定符和函数体的词法单元。跳过识别到的测试入口和不足 10 个词法单元的短函数体，花括号也计入长度。
+- 默认只查文件顶层具名函数。加 `--nested` 可查内联模块和简单的 `impl`，位置含文件内的 `module` 路径和接收类型标识符 `receiver`。词法扫描不解析类型、不展开宏，复杂声明可能被跳过，查看 `limitations` 和 `skipped_scopes`。候选仍需人工复核。
+- `--find` 按名称区分大小写查子串。分组模式忽略函数名、可见性、注释、排版和外部属性，保留参数、返回类型、限定符和函数体的词法单元。跳过 `main`、识别到的测试入口和不足 10 个词法单元的短函数体，花括号也计入长度。
 - 结果仅含位置和统计。先看 `scope`、`incomplete`、`truncated` 和 `unverified_projects`。空结果只说明本次范围内没有命中。`review_required` 始终为真。相同函数可能使用不同的常量或特性，需先比较调用方、依赖、错误行为和边界测试。
 - 每次最多读取 32 个包的 256 个源码文件，共 4 MiB，单文件不超过 256 KiB。最多返回 12 项，每组展示 6 个位置。`--find` 会跳过不含查询片段的文件的词法分析，发现第 13 个结果后立即停止并标记截断。遇到上限时可按目录拆分。目录入口含符号链接会被拒绝，源码树中的链接会跳过。
 
@@ -162,6 +184,35 @@ rba consumers ./common --json
 - **重复构建**。首次使用 Cargo 确认目录，缓存布局校验值和本地包目录列表。后续检查目录身份、本地包清单、祖先清单、工具链文件及环境，无需遍历源码。输入改变时重新确认。对不超过 64 KiB 的自包含 Cargo 配置，校验文件内容后可复用先前确认的标准布局。遇到 include、转义、目录设置、符号链接或无法核实的配置时重新查询 Cargo。任何 Cargo 配置文件都会禁用跨项目共享和并行默认值。选测不缓存完整的依赖图，也不跳过已选测试。启用共享后另存本地清单声明的依赖路径。
 - **选测**。干净工作树或非 Rust 变更可以直接返回工作区计划。需要依赖图时流式读取必要字段，一次构建反向索引。选测和实际构建共享同一次查询得到的路径信息。
 - **诊断**。默认只在主动执行 `rba status`、`rba gc` 或使用 `rba ui` 读取数据时同步统计。严格模式会在受管命令退出后同步检查预算。没有轮询、常驻进程或构建输出日志。
+
+## 监测与协调跨端构建
+
+只在需要观察峰值或限制并发的任务上包裹原有命令。没有后台服务，普通 Cargo 命令和钩子不会自动采样。以下示例在各自应用目录运行。
+
+```sh
+rba observe --json -- pnpm run build
+rba observe --path "$HOME/Library/Developer/Xcode/DerivedData" --json -- xcodebuild build
+rba guard --peak-mib 2048 --min-free-mib 1024 --wait-secs 60 --json -- ./gradlew assembleDebug
+rba guard --peak-mib 512 --json -- rba cargo check --message-format=json
+```
+
+两种命令保留子进程的工作目录、参数和标准流。外层不决定缓存归属，内层的 `cargo` 与 `rba cargo` 仍各自按原规则运行。正常退出传回子命令退出码，Unix 信号退出按 `128 + 信号编号` 返回。包装器不因空间下降而停止任务或额外回收。命令自身的清理规则继续生效。
+
+- **采样**。启动前和结束后各读一次，运行期间默认每秒一次。`--interval-ms` 可设为 100 到 60000。观察范围与 `storage` 相同，可重复用 `--path` 补充其他分区，最多 32 个。Unix 按设备号合并。目录未创建时查询最近已有的祖先。无法推断构建脚本的所有实际输出位置。
+- **结果**。`--json` 把事件写到标准错误流，可能和构建日志混排。标准输出留给子命令。筛选 `event=rba.disk_summary`，读取 `volumes` 中的 `start_bytes`、`min_bytes`、`end_bytes`、`max_drop_bytes` 和 `missing_samples`。读数缺失会标记 `complete=false`。降幅按起始值减采样最低值计算，包含同一分区的其他写入，短暂低点仍可能漏采。预警仅在进入低空间或恢复时发出 `rba.disk_pressure`。不记录原始命令行、环境变量或历史曲线。
+- **启动协调**。Unix 上共用 `RBA_HOME` 的 `guard` 在各个检测到的文件系统分别检查可用量。每个卷都按完整的 `--peak-mib` 预计新增量计算，另保留活跃任务中最高的最低空闲要求。缓存卷沿用已配置的预留下限。`--min-free-mib` 在所有卷上设置本次下限。小容量临时卷也会参与。默认立即返回，指定 `--wait-secs` 后限时复查。读数不明时拒绝启动。拒绝返回 2，JSON 事件为 `rba.guard_refused`。对子任务已写入的数据不提前抵扣预留值，因此可能保守地多等一段时间。
+- **适用范围**。外层峰值应覆盖并行子任务合计。嵌套调用沿用活跃的外层预留，新增卷或更高预算要在外层声明。正常结束释放预留。包装进程意外终止时，仍持有继承锁的子进程可继续保护预留，最后一个持有者退出后由下一次协调清除过期记录。无法约束未参与的任务、主动关闭继承描述符的子进程或后台守护任务。共享底层容量的不同设备也可能互相影响。此机制不提供硬配额。
+
+### 外部目录与回收估算
+
+```sh
+rba status --json --path web/node_modules --path android/app/build
+rba gc --aggressive --json
+```
+
+在 `status` 增加 `--path` 后，`read_only` 列出外部目录，`usage` 汇总受管、原生和附加目录的并集，父子路径不重复汇总。只读目录不写标记、不授予任何清理权限。根路径含符号链接时拒绝，内部链接跳过。出错时查看 `complete`、`usage.errors` 和 `errors`。检测到当前工作区同时有两套中间产物时，查看 `possible_duplicates` 和 `default_check` 的默认检查路径及原因。两处有文件不能证明内容相同。
+
+`selected_bytes` 继续表示逻辑大小。预览时 `selected_allocated_bytes` 统计去重后的普通文件分配块，`retained_hardlink_bytes` 为候选外仍有链接的分配块，`estimated_reclaimable_bytes` 为扣除后的估算。`estimated_shortfall_bytes` 也采用这一估算。读数不可用、测量期间发生变化或硬链接记录超过上限时，估算可为 `null`，同时返回 `estimate_unavailable_reason`。快照、克隆、打开中的文件和其他进程都会影响实测值。选中范围仍按原有逻辑预算限制，估算不足不会扩大删除范围。
 
 ## AI 如何判断磁盘压力
 
@@ -236,6 +287,7 @@ rba storage
 | 用户级环境变量 | 默认值 | 作用 |
 | --- | --- | --- |
 | `RBA_HOME` | 用户缓存目录下的 `rba` | 可指定独立的绝对路径 |
+| `RBA_MANIFEST_PRIVATE` | 关闭 | `1` 允许显式的 `rba cargo` 在验证清单与布局后使用私有缓存 |
 | `RBA_MAX_GIB` | `20` | 受管中间产物总预算，正整数 |
 | `RBA_MAX_MIB` | 未设置 | 按 MiB 精确设置总预算，正整数。设置时优先于 `RBA_MAX_GIB` |
 | `RBA_STRICT` | 关闭 | `1` 开启构建后预算检查，`0` 恢复近期保护。环境变量优先于已保存的对应设置 |

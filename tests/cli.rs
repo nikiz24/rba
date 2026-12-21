@@ -18,6 +18,9 @@ mod alerts;
 mod compat;
 #[path = "cli/editor.rs"]
 mod editor;
+#[cfg(unix)]
+#[path = "cli/guard.rs"]
+mod guard;
 #[path = "cli/reuse.rs"]
 mod reuse;
 #[path = "cli/storage.rs"]
@@ -55,6 +58,8 @@ impl Sandbox {
         for var in [
             "RBA_AUTO_GC",
             "RBA_TRACE",
+            "RBA_GUARD_TOKEN",
+            "RBA_MANIFEST_PRIVATE",
             "RBA_DISK_ALERTS",
             "RBA_JOBS",
             "CARGO_BUILD_JOBS",

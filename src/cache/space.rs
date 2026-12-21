@@ -84,17 +84,17 @@ impl Pressure {
 }
 
 #[cfg(unix)]
-fn device(path: &Path) -> Option<u64> {
+pub(super) fn device(path: &Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     Some(existing(path).ok()?.metadata().ok()?.dev())
 }
 
 #[cfg(not(unix))]
-fn device(_: &Path) -> Option<u64> {
+pub(super) fn device(_: &Path) -> Option<u64> {
     None
 }
 
-fn locations(base: &Path, cwd: &Path) -> Vec<(&'static str, PathBuf)> {
+pub(super) fn locations(base: &Path, cwd: &Path) -> Vec<(&'static str, PathBuf)> {
     let mut paths = vec![
         ("cache", base.to_owned()),
         ("project", cwd.to_owned()),

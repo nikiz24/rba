@@ -4,6 +4,10 @@ mod doctor;
 pub use doctor::doctor;
 mod gc;
 mod locks;
+mod manifest;
+pub(crate) mod observe;
+#[cfg(unix)]
+mod reservation;
 mod space;
 mod storage;
 pub(crate) use alerts::hint as disk_hint;
@@ -224,6 +228,21 @@ pub fn prepare(
     if explicit_location() {
         return Ok(None);
     }
+    let private_manifest = !crate::manageable(args);
+    let known = if private_manifest {
+        if !manifest::enabled() {
+            return Ok(None);
+        }
+        match manifest::resolve(args, &mut serde_json::Value::Null) {
+            Ok(layout) => Some(layout),
+            Err(reason) => {
+                trace(format_args!("native Cargo ({reason})"));
+                return Ok(None);
+            }
+        }
+    } else {
+        known
+    };
     let fallback = |err| {
         trace(format_args!("using original Cargo paths ({err})"));
         Ok(None)
@@ -241,7 +260,7 @@ pub fn prepare(
     };
     let policy = Policy::load(&base)?;
     let guarded = policy.strict || policy.reserve > 0;
-    let result = route(command, args, known, base, policy);
+    let result = route(command, args, known, base, policy, private_manifest);
     if guarded {
         result
     } else {
@@ -265,8 +284,9 @@ fn route(
     known: Option<Layout>,
     base: PathBuf,
     policy: Policy,
+    private_manifest: bool,
 ) -> Result<Option<Lease>> {
-    let probe = Probe::new();
+    let probe = if private_manifest { None } else { Probe::new() };
     let cached = probe.as_ref().and_then(|p| p.lookup(&base));
     let cached = cached.filter(|hint| known.as_ref().is_none_or(|plan| hint.covers(plan)));
     let miss = cached.is_none();

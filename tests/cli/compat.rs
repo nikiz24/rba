@@ -205,3 +205,115 @@ fn requested_output_survives_the_rtk_entry_point() {
         .unwrap();
     assert_eq!(normal.status.code(), Some(73));
 }
+
+#[test]
+fn explicit_manifest_in_a_hybrid_repo_is_diagnosed_from_callers_directory() {
+    let s = Sandbox::new();
+    let dir = s.workspace("Rust Core");
+    let manifest = dir.join("Cargo.toml");
+    fs::create_dir(dir.join(".cargo")).unwrap();
+    fs::write(
+        dir.join(".cargo/config.toml"),
+        "[build]\ntarget-dir='mobile-out'",
+    )
+    .unwrap();
+    for args in [
+        vec!["check", "--manifest-path", "./Rust Core/Cargo.toml"],
+        vec!["check", "--manifest-path=Rust Core/Cargo.toml"],
+        vec!["check", "--manifest-path", manifest.to_str().unwrap()],
+    ] {
+        let route = doctor(&s, &s.0, &args);
+        assert_eq!(route["route"], "native");
+        assert_eq!(route["reason_code"], "explicit_manifest_path");
+        assert_eq!(route["workspace"], json!(dir.canonicalize().unwrap()));
+        assert_eq!(
+            route["target"],
+            json!(dir.canonicalize().unwrap().join("target"))
+        );
+    }
+    let args = ["check", "--manifest-path", "./Rust Core/Cargo.toml"];
+    let inspect = |options: &[&str]| -> Value {
+        serde_json::from_slice(
+            &ok(s
+                .rba(&["doctor", "--json", "--", "cargo"])
+                .args(args)
+                .args(options)
+                .env("RBA_MANIFEST_PRIVATE", "1"))
+            .stdout,
+        )
+        .unwrap()
+    };
+    let info = inspect(&[]);
+    assert_eq!(info["route"], "private", "{info}");
+    for conflict in [
+        "--target-dir=alt",
+        "--config=build.jobs=3",
+        "--manifest-path=another",
+    ] {
+        assert_eq!(inspect(&[conflict])["route"], "native");
+    }
+    assert!(!s.0.join("cache").exists());
+    ok(s.rba(&["cargo"])
+        .args(args)
+        .env("RBA_MANIFEST_PRIVATE", "1"));
+    assert_eq!(info["build_dir"], json!(s.slot(&dir).join("build")));
+    assert!(!dir.join("mobile-out").exists());
+    ok(s.rba(&["cargo"]).args(args));
+    fs::remove_file(dir.join(".cargo/config.toml")).unwrap();
+    let status: Value =
+        serde_json::from_slice(&ok(s.rba(&["status", "--json"]).current_dir(&dir)).stdout).unwrap();
+    assert_eq!(
+        status["possible_duplicates"][0]["managed"],
+        info["build_dir"]
+    );
+}
+
+#[test]
+fn changes_json_reuses_git_selection_offline_without_changing_test_commands() {
+    let s = Sandbox::new();
+    let root = s.workspace("repo");
+    fs::write(root.join("codec/src/lib.rs"), "pub fn value()->u8{3}").unwrap();
+    let plan = |args: &[&str]| -> Value {
+        serde_json::from_slice(&ok(s.rba(&["plan", "--json"]).args(args).current_dir(&root)).stdout)
+            .unwrap()
+    };
+    let git = plan(&[]);
+    assert_eq!(git["change_source"], "git");
+    fs::remove_dir_all(root.join(".git")).unwrap();
+    let changes = |paths: Value| -> Value {
+        fs::write(root.join("list.json"), paths.to_string()).unwrap();
+        plan(&["--changes-json", "list.json"])
+    };
+    let selected = changes(json!(["codec/src/lib.rs"]));
+    assert_eq!(selected["change_source"], "explicit");
+    assert_eq!(selected["command"], git["command"]);
+    assert_eq!(selected["scope"], "packages", "{selected}");
+    assert_eq!(
+        changes(json!(["other/src/old.rs", "cli/src/new.rs"]))["changed_packages"],
+        json!(["cli", "other"])
+    );
+    for paths in [
+        json!([]),
+        json!(["codec/src/../../other/src/lib.rs"]),
+        json!(["/tmp/src/lib.rs"]),
+        json!(["codec/src/lib.rs", "web/package.json"]),
+        json!(["Cargo.lock"]),
+        json!(["unknown.rs"]),
+        json!({}),
+    ] {
+        assert_eq!(changes(paths)["scope"], "workspace");
+    }
+    for args in [&["test", "--affected"][..], &["plan", "--base", "HEAD"]] {
+        assert_eq!(
+            s.rba(args)
+                .current_dir(&root)
+                .args(["--changes-json", "list.json"])
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+    assert!(!s.0.join("cache").exists());
+}

@@ -7,7 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const INSTRUCTIONS: &str = "For Rust work, if rba is installed, use 'rba cargo' for check, build, test, clippy and run. Preserve explicit flags, test scope and CI commands. For local iteration, inspect 'rba plan --json' or run 'rba test --affected'. Look for existing helpers with 'rba reuse --find NAME --json' before adding one. Check 'rba storage --json' under disk pressure. Preview with 'rba gc --json' and ask before applying cleanup. Avoid routine cargo clean.";
+const PREVIOUS_INSTRUCTIONS: &str = "For Rust work, if rba is installed, use 'rba cargo' for check, build, test, clippy and run. Preserve explicit flags, test scope and CI commands. For local iteration, inspect 'rba plan --json' or run 'rba test --affected'. Look for existing helpers with 'rba reuse --find NAME --json' before adding one. Check 'rba storage --json' under disk pressure. Preview with 'rba gc --json' and ask before applying cleanup. Avoid routine cargo clean.";
+pub const INSTRUCTIONS: &str = "For Rust work, use 'rba cargo' for check, build, test, clippy and run when installed. Preserve flags, test scope and CI. For local edits, preview 'rba plan --json' or run 'rba test --affected'. Find helpers with 'rba reuse --nested --find NAME --json'. Under disk pressure check 'rba storage --json'. For long mobile or web builds use 'rba observe --json -- COMMAND' or 'rba guard --help' for coordinated budgets. Preview 'rba gc --json', ask before cleanup and recheck actual free space. Avoid routine cargo clean.";
 
 const USAGE: &str =
     "usage: rba init -g <--codex|--claude|--gemini|--copilot|--opencode> [--dry-run] [--uninstall]";
@@ -203,18 +204,19 @@ fn instructions(old: &str, remove: bool) -> Result<String> {
     const END: &str = "<!-- rba:end -->";
     let block = format!("{BEGIN}\n{INSTRUCTIONS}\n{END}\n");
     if old.contains(BEGIN) || old.contains(END) {
-        let owned = if old.starts_with(BEGIN) {
-            block
+        let prefix = if old.starts_with(BEGIN) { "" } else { "\n\n" };
+        let current = format!("{prefix}{block}");
+        let previous = format!("{prefix}{BEGIN}\n{PREVIOUS_INSTRUCTIONS}\n{END}\n");
+        let owned = if old.contains(&current) {
+            &current
         } else {
-            format!("\n\n{block}")
+            &previous
         };
-        if !old.contains(&owned) || old.matches(BEGIN).count() != 1 || old.matches(END).count() != 1
+        if !old.contains(owned) || old.matches(BEGIN).count() != 1 || old.matches(END).count() != 1
         {
             return Err("modified or ambiguous RBA instructions, leaving file unchanged".into());
         }
-        if remove {
-            return Ok(old.replacen(&owned, "", 1));
-        }
+        return Ok(old.replacen(owned, if remove { "" } else { &current }, 1));
     } else if !remove {
         return Ok(if old.is_empty() {
             block
@@ -354,4 +356,21 @@ pub fn init(flags: &[&str]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn upgrades_only_an_intact_portable_guide() {
+        let original = "My preferences\n";
+        let previous = format!(
+            "{original}\n\n<!-- rba:begin -->\n{PREVIOUS_INSTRUCTIONS}\n<!-- rba:end -->\n"
+        );
+        let current = instructions(&previous, false).unwrap();
+        assert!(current.contains("rba observe"));
+        assert_eq!(instructions(&current, true).unwrap(), original);
+        assert_eq!(instructions(&previous, true).unwrap(), original);
+        assert!(instructions(&previous.replace("Rust", "custom"), false).is_err());
+    }
 }

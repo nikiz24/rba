@@ -271,3 +271,37 @@ fn name_search_stops_after_proving_truncation_and_keeps_raw_names() {
     assert_eq!(result["results"].as_array().unwrap().len(), 12);
     assert_eq!(result["results"][11]["name"], "r#query_11");
 }
+
+#[test]
+fn optional_nested_scan_returns_inline_modules_and_receivers_without_source() {
+    let s = Sandbox::new();
+    package(
+        &s,
+        "mobile",
+        r#"
+mod web {
+    mod bindings {
+        fn normalize(value: i32)->i32 { value.saturating_add(42).max(7) }
+        impl<T> Adapter<T> { fn convert(value: i32)->i32 { value.saturating_add(42).max(7) } }
+        impl Proxy for Other { fn normalize(value: i32)->i32 { value.saturating_add(41).max(7) } }
+        macro_rules! x { () => { fn normalize() {} } }
+    }
+}
+impl (u8,u8) { fn unsupported() {} }
+"#,
+    );
+    let paths = ["projects/mobile", "--nested"];
+    let out = report(&s, &paths);
+    assert_eq!(out["results"].as_array().unwrap().len(), 1, "{out}");
+    let hits = &out["results"][0]["locations"];
+    assert_eq!(hits[0]["module"], "web::bindings");
+    assert!(hits[0]["receiver"].is_null());
+    assert_eq!(hits[1]["receiver"], "Adapter");
+    assert_eq!(hits[1]["line"], 5);
+    assert_eq!(out["skipped_scopes"], 1);
+    assert_eq!(out["review_required"], true);
+    assert!(!out.to_string().contains("saturating_add"));
+    let out = report(&s, &["projects/mobile", "--nested", "--find", "normalize"]);
+    assert_eq!(out["results"].as_array().unwrap().len(), 2);
+    assert_eq!(out["results"][1]["receiver"], "Other");
+}

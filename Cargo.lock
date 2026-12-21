@@ -85,6 +85,7 @@ dependencies = [
  "fs2",
  "getrandom",
  "httparse",
+ "libc",
  "rustc_lexer",
  "serde_core",
  "serde_json",

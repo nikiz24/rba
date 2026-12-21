@@ -2,7 +2,8 @@ use crate::{Result, layout::Layout};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    path::Path,
+    io::Read,
+    path::{Component, Path},
     process::Command,
 };
 
@@ -16,6 +17,7 @@ pub struct Plan {
     pub args: Vec<String>,
     pub layout: Option<Layout>,
     reason: String,
+    source: &'static str,
     json: bool,
 }
 
@@ -34,6 +36,7 @@ impl Plan {
                     "changed_packages": self.packages.as_ref().map(|p| &p.changed),
                     "selected_packages": self.packages.as_ref().map(|p| &p.selected),
                     "command":command,
+                    "change_source":self.source,
                     "reason":self.reason
                 })
             );
@@ -45,11 +48,15 @@ impl Plan {
 
 pub fn select(options: &[&str], execute: bool) -> Result<Plan> {
     let mut base = None;
+    let mut changes = None;
     let mut json = false;
     let mut iter = options.iter();
     while let Some(&arg) = iter.next() {
         match arg {
-            "--base" if base.is_none() => {
+            "--changes-json" if !execute && changes.is_none() && base.is_none() => {
+                changes = Some(*iter.next().ok_or("expected a JSON file or -")?);
+            }
+            "--base" if base.is_none() && changes.is_none() => {
                 let revision = *iter.next().ok_or("missing base revision")?;
                 if revision.trim().is_empty() || revision.starts_with('-') {
                     return Err("expected a Git revision after --base".into());
@@ -61,7 +68,11 @@ pub fn select(options: &[&str], execute: bool) -> Result<Plan> {
         }
     }
     let mut layout = None;
-    let (packages, reason) = match affected(base, &mut layout) {
+    let selection = match changes {
+        Some(path) => explicit(path, &mut layout),
+        None => affected(base, &mut layout),
+    };
+    let (packages, reason) = match selection {
         Ok((packages, reason)) => (Some(packages), reason),
         Err(err) => (None, format!("workspace fallback ({err})")),
     };
@@ -77,9 +88,43 @@ pub fn select(options: &[&str], execute: bool) -> Result<Plan> {
         packages,
         args,
         reason,
+        source: if changes.is_some() { "explicit" } else { "git" },
         json,
         layout,
     })
+}
+
+fn explicit(path: &str, layout: &mut Option<Layout>) -> Result<(Packages, String)> {
+    const LIMIT: u64 = 1024 * 1024;
+    let reader: Box<dyn Read> = if path == "-" {
+        Box::new(std::io::stdin())
+    } else {
+        Box::new(std::fs::File::open(path)?)
+    };
+    let mut buf = Vec::new();
+    reader.take(LIMIT + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > LIMIT {
+        return Err("change list exceeds 1 MiB".into());
+    }
+    let paths: Vec<String> = serde_json::from_slice(&buf)?;
+    if paths.len() > 16384
+        || paths.iter().any(|s| {
+            s.is_empty()
+                || s.contains(['\0', '\\'])
+                || s.split('/').any(|p| matches!(p, "" | "." | ".."))
+                || !Path::new(s)
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+        })
+    {
+        return Err("invalid workspace-relative change list".into());
+    }
+    classify(
+        None,
+        "explicit changes",
+        paths.iter().map(String::as_str),
+        layout,
+    )
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
@@ -118,6 +163,15 @@ fn affected(base: Option<&str>, layout: &mut Option<Layout>) -> Result<(Packages
     let paths = diff
         .split_terminator('\0')
         .chain(extra.split_terminator('\0'));
+    classify(Some(root), &point, paths, layout)
+}
+
+fn classify<'a>(
+    git_root: Option<&Path>,
+    point: &str,
+    paths: impl Iterator<Item = &'a str> + Clone,
+    layout: &mut Option<Layout>,
+) -> Result<(Packages, String)> {
     if paths.clone().next().is_none() {
         return Err("no changes against baseline".into());
     }
@@ -128,12 +182,15 @@ fn affected(base: Option<&str>, layout: &mut Option<Layout>) -> Result<(Packages
     let try_single = paths
         .clone()
         .all(|p| p.starts_with("src/") || p.starts_with("tests/"))
-        && root.join("Cargo.lock").is_file();
+        && git_root
+            .unwrap_or(Path::new("."))
+            .join("Cargo.lock")
+            .is_file();
     let meta = crate::metadata::for_plan(try_single)?;
     let info = Layout::from_metadata(&meta)?;
-    let same_root = root == info.root;
+    let root = info.root.clone();
     *layout = Some(info);
-    if !same_root {
+    if git_root.is_some_and(|dir| dir != root) {
         return Err("workspace is not the Git root".into());
     }
 
@@ -178,6 +235,18 @@ fn affected(base: Option<&str>, layout: &mut Option<Layout>) -> Result<(Packages
     let mut changed = HashSet::new();
     for path in paths {
         let file = root.join(path);
+        if git_root.is_none() {
+            let mut prefix = root.clone();
+            for part in Path::new(path).components() {
+                prefix.push(part);
+                match prefix.symlink_metadata() {
+                    Ok(m) if m.is_symlink() => return Err("symlink in explicit change path".into()),
+                    Ok(_) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
         let Some((dir, pkg)) = file.ancestors().find_map(|p| by_dir.get_key_value(p)) else {
             return Err(format!("unmapped input {path:?}").into());
         };

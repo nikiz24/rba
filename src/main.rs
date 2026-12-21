@@ -24,19 +24,21 @@ const HELP: &str = "Rust Build Assistant — Cargo proxy for coding agents
   rba init -g <--codex|--claude|--gemini|--copilot|--opencode> [--dry-run] [--uninstall]
   rba instructions                    print portable instructions for coding agents
   rba cargo <command> [args...]       preserve Cargo's target and test selection
-  rba plan [--base REV] [--json]      explain affected packages, without running tests
+  rba plan [--base REV | --changes-json FILE] [--json]  preview affected packages
   rba test --affected [--base REV]    run selected packages and report build reuse
   rba ide [--vscode | --lsp]          print rust-analyzer settings without editing files
   rba ui [--no-open | --export FILE]  launch local dashboard or save offline snapshot
   rba doctor [--json] [-- cargo ...]  predict a build route without running it
-  rba status [--json]                 show managed usage, excess and free space
+  rba observe [options] -- CMD ...   sample disk space while running any build
+  rba guard --peak-mib N [options] -- CMD ...  reserve space with other guards
+  rba status [--json [--path DIR]...]  report usage, optional read-only directories
   rba storage [--json]                show policy and a quick disk snapshot with --json
   rba storage --alerts auto|always|off  control disk notices in hooks independently of GC
   rba storage --strict --max-mib N [--min-free-mib N]
                                       enforce after builds, including recent caches
   rba storage --reset                 reset storage limits, keep alerts and caches
   rba share [--root DIR | --off]      choose one trusted parent for new shared builds
-  rba reuse [DIR ...] [--observed] [--find NAME] [--json]  find reuse candidates without editing
+  rba reuse [DIR ...] [--observed] [--nested] [--find NAME] [--json]  review reuse candidates
   rba consumers [DIR] [--json]        list known projects using a local library
   rba gc [--strict] [--apply] [--json] preview or collect managed caches
   rba gc --aggressive [--min-free-mib N] [--apply] [--json]
@@ -45,7 +47,8 @@ const HELP: &str = "Rust Build Assistant — Cargo proxy for coding agents
 
 Defaults: up to 2 jobs, working tree vs HEAD, 20 GiB budget, 14 days idle.
 Environment: RBA_HOME, RBA_MAX_GIB (or RBA_MAX_MIB), RBA_MAX_AGE_DAYS, RBA_AUTO_GC=0,
-             RBA_STRICT=1, RBA_MIN_FREE_MIB, RBA_DISK_ALERTS, RBA_JOBS=0 for native parallelism, RBA_TRACE=1 for diagnostics.";
+             RBA_STRICT=1, RBA_MIN_FREE_MIB, RBA_DISK_ALERTS, RBA_JOBS=0 for native parallelism,
+             RBA_MANIFEST_PRIVATE=1 for verified explicit manifests, RBA_TRACE=1 for diagnostics.";
 
 fn trace(message: std::fmt::Arguments<'_>) {
     if env::var("RBA_TRACE").as_deref() == Ok("1") {
@@ -68,6 +71,9 @@ fn run() -> Result<i32> {
     // own options as text. The subprocess always receives the original argv.
     let raw: Vec<_> = env::args_os().skip(1).collect();
     match raw.as_slice() {
+        [mode, args @ ..] if mode == "observe" || mode == "guard" => {
+            return cache::observe::run(mode == "guard", args);
+        }
         [cargo, args @ ..] if cargo == "cargo" => return proxy(args, false, false, None),
         [prefix, cargo, args @ ..] if prefix == "rtk" && cargo == "cargo" => {
             return proxy(args, true, false, None);
@@ -198,7 +204,7 @@ fn proxy(
     cmd.args(head);
     // An opaque Cargo-side argument may specify its own directory. Only
     // interpret a complete Cargo command or a prefix ending at its separator.
-    let lease = if (parsed.len() == args.len() || parsed.contains(&"--")) && manageable(&parsed) {
+    let lease = if parsed.len() == args.len() || parsed.contains(&"--") {
         cache::prepare(&mut cmd, &parsed, layout)?
     } else {
         None

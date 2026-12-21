@@ -91,6 +91,29 @@ The default target is **20 GiB across managed builds**. Caches expire after 14 i
 
 If that preview looks right, `rba storage --strict --max-mib 4096` saves the policy. Strict mode can evict recent caches after a build. Usage can temporarily exceed the budget. Restore defaults with `rba storage --reset`.
 
+## Rust in a mobile or web app
+
+Start with the command your project already runs. Use `observe` to catch a temporary drop in free space that disappears before the build ends. Add `guard` when several agents could start large builds at once.
+
+```sh
+rba observe --json -- pnpm run build
+rba observe --json -- ./gradlew assembleDebug
+rba guard --peak-mib 2048 --min-free-mib 1024 --wait-secs 60 -- xcodebuild build
+rba status --json --path web/node_modules --path android/app/build
+```
+
+The example guard budgets **2 GiB of new writes** and keeps **1 GiB free** on each detected filesystem. If another guard has claimed that space, it waits up to 60 seconds. Use your own estimates. Guards coordinate on Unix through the same `RBA_HOME`. Other processes can still fill the disk. Neither wrapper runs cleanup or redirects Cargo. Extra directories in `status` are read-only.
+
+<details>
+<summary>Agent workflow and output fields</summary>
+
+- In a mixed repo, try `rba doctor --json -- cargo check --manifest-path rust/Cargo.toml` from the actual build directory. The default is native. Set `RBA_MANIFEST_PRIVATE=1` for both doctor and `rba cargo` to opt into verified private layouts. Explicit overrides and existing native intermediates can keep the native route.
+- Both wrappers inherit the child’s streams. With `--json`, read RBA events from stderr alongside build logs. Look for `rba.disk_summary`, per-volume `min_bytes`, `max_drop_bytes` and `complete`. Drops include other writes. Sampling can miss short spikes. A refused guard returns 2 before starting the command. Add `--path DIR` for outputs on other disks. Run `rba guard --help` for options.
+- In a GC preview, `selected_bytes` measures logical file lengths. Use `estimated_reclaimable_bytes` for a block-based estimate that excludes retained hard links. Null means unknown. Recheck real free space after cleanup.
+- Without a Git baseline, supply a complete array of workspace-relative paths to `rba plan --changes-json changes.json --json`. Include both sides of renames. This is a Rust-only preview. Keep app and CI tests. Use `rba reuse --nested --find normalize --json` to include inline modules and simple impl methods.
+
+</details>
+
 ## Sharing demo
 
 Run this [offline comparison](examples/check-sharing.sh) from the RBA checkout. It creates temporary projects, runs each app’s own test and checks Cargo’s `fresh` flag. Your settings stay unchanged.

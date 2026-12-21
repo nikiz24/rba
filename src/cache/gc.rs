@@ -1,3 +1,4 @@
+mod usage;
 use super::{
     DAY, MIB, Policy, TOUCH,
     locks::{cargo_locks, same_volume},
@@ -97,7 +98,16 @@ struct Scan<'a> {
     parts: &'a mut Vec<Incremental>,
 }
 
-fn size(dir: &Path, pace: &mut Option<u32>, scan: &mut Option<Scan<'_>>) -> io::Result<u64> {
+fn size(
+    dir: &Path,
+    pace: &mut Option<u32>,
+    scan: &mut Option<Scan<'_>>,
+    mut usage: Option<&mut usage::Usage>,
+    depth: u16,
+) -> io::Result<u64> {
+    if depth > 128 {
+        return Err(io::Error::other("directory nesting limit"));
+    }
     let mut bytes = 0_u64;
     let profile = scan.as_ref().is_some_and(|s| incremental_dir(s.root, dir));
     let mut splittable = profile;
@@ -124,7 +134,7 @@ fn size(dir: &Path, pace: &mut Option<u32>, scan: &mut Option<Scan<'_>>) -> io::
                 }
             }
             let path = entry.path();
-            let child = size(&path, pace, scan)?;
+            let child = size(&path, pace, scan, usage.as_deref_mut(), depth + 1)?;
             if splittable {
                 let stamp = meta.modified().ok();
                 if !crate_cache(&path) || stamp.is_none() {
@@ -143,7 +153,11 @@ fn size(dir: &Path, pace: &mut Option<u32>, scan: &mut Option<Scan<'_>>) -> io::
             // granularity. Never account for a child and its parent twice.
             splittable = false;
             if kind.is_file() {
-                bytes = bytes.saturating_add(entry.metadata()?.len());
+                let meta = entry.metadata()?;
+                if let Some(tally) = usage.as_deref_mut() {
+                    tally.file(&meta);
+                }
+                bytes = bytes.saturating_add(meta.len());
             }
         }
     }
@@ -278,7 +292,7 @@ impl Entry {
             drop(file);
         }
         if self.state == State::Interrupted {
-            self.bytes = size(&self.path, pace, &mut None)?;
+            self.bytes = size(&self.path, pace, &mut None, None, 0)?;
             return Ok(());
         }
         self.parts.clear();
@@ -289,6 +303,8 @@ impl Entry {
                 root: &self.path,
                 parts: &mut self.parts,
             }),
+            None,
+            0,
         )?;
         self.parts.sort_unstable_by(|a, b| {
             b.whole
@@ -453,6 +469,7 @@ impl Entry {
 
 #[derive(Default)]
 struct Report {
+    selection: usage::Usage,
     entries: Vec<Value>,
     errors: Vec<Value>,
     total: u64,
@@ -465,19 +482,41 @@ impl Report {
         self.errors
             .push(json!({"path":path.to_string_lossy(),"error":err.to_string()}));
     }
-    fn record(&mut self, item: &Entry, label: &str, selected: u64, age: u64, json: bool) {
+    fn record(
+        &mut self,
+        item: &Entry,
+        label: &str,
+        selected: u64,
+        action: Action,
+        age: u64,
+        json: bool,
+    ) {
         let owner = layout::workspace(&item.owner).unwrap_or(&item.owner);
         let clippy = item.owner.starts_with(layout::CLIPPY);
         let wrapped = item.owner.starts_with(layout::WRAPPED);
-        let paths = if matches!(label, "would-trim" | "trimmed") {
-            item.trim_parts(selected)
-                .into_iter()
-                .filter_map(|p| p.path.strip_prefix(&item.path).ok())
-                .map(Path::to_string_lossy)
-                .collect::<Vec<_>>()
+        let parts = if let Action::Trim(excess) = action
+            && matches!(label, "would-trim" | "trimmed")
+        {
+            item.trim_parts(excess)
         } else {
             Vec::new()
         };
+        if label.starts_with("would-") {
+            for path in parts
+                .iter()
+                .map(|part| &part.path)
+                .chain(parts.is_empty().then_some(&item.path))
+            {
+                if let Err(err) = self.selection.measure(path) {
+                    self.error(path, err);
+                }
+            }
+        }
+        let paths = parts
+            .into_iter()
+            .filter_map(|p| p.path.strip_prefix(&item.path).ok())
+            .map(Path::to_string_lossy)
+            .collect::<Vec<_>>();
         if json {
             self.entries.push(json!({
                 "owner":owner,"clippy":clippy,"wrapped":wrapped,"trim_paths":paths,"path":item.path.to_string_lossy(),"action":label,
@@ -764,7 +803,7 @@ fn collect(
         needed = needed.saturating_sub(selected);
         if !mode.quiet() {
             let age = now.duration_since(item.stamp).unwrap_or_default().as_secs() / DAY;
-            report.record(&item, label, selected, age, json);
+            report.record(&item, label, selected, action, age, json);
         }
     }
     Ok(report)
@@ -805,7 +844,7 @@ pub(super) fn external(target: Option<PathBuf>) -> Vec<Value> {
     paths
         .into_iter()
         .filter(|p| real_dir(p))
-        .map(|dir| match size(&dir, &mut None, &mut None) {
+        .map(|dir| match size(&dir, &mut None, &mut None, None, 0) {
             Ok(bytes) => json!({"path":dir.to_string_lossy(),"bytes":bytes}),
             Err(err) => json!({"path":dir.to_string_lossy(),"error":err.to_string()}),
         })
@@ -822,7 +861,7 @@ fn as_json(
     let selected = report.total - report.remaining;
     let excess = report.remaining.saturating_sub(policy.budget);
     let deficit = available.map(|v| policy.reserve.saturating_sub(v));
-    json!({
+    let mut out = json!({
         "mode":if mode==Mode::Status {"status"} else if mode.write(){"apply"} else {"preview"},
         "strict":policy.strict,"automatic":super::auto_enabled(),
         "budget_bytes":policy.budget,"managed_bytes":report.total,"interrupted_bytes":report.interrupted,
@@ -831,7 +870,11 @@ fn as_json(
         "available_bytes":available,"min_free_bytes":policy.reserve,"free_deficit_bytes":deficit,
         "complete":report.errors.is_empty(),"errors":report.errors,
         "entries":report.entries,"unmanaged":external
-    })
+    });
+    if mode == Mode::Preview {
+        report.selection.preview(&mut out, selected);
+    }
+    out
 }
 pub(super) fn preview(base: &Path, policy: Policy) -> Result<Value> {
     let report = collect(base, policy, Mode::Preview, true, None)?;
@@ -857,12 +900,20 @@ pub fn report(gc: bool, args: &[&str]) -> Result<()> {
     let mut mode = if gc { Mode::Preview } else { Mode::Status };
     let aggressive = gc && args.contains(&"--aggressive");
     let mut requested = None;
+    let mut extra = Vec::new();
     let mut options = args.iter().enumerate();
     while let Some((i, arg)) = options.next() {
-        if args[..i].contains(arg) {
+        if *arg != "--path" && args[..i].contains(arg) {
             return Err("duplicate option".into());
         }
         match *arg {
+            "--path" if !gc && extra.len() < 32 => {
+                let (_, path) = options
+                    .next()
+                    .filter(|(_, s)| !s.is_empty())
+                    .ok_or("expected a read-only directory")?;
+                extra.push(PathBuf::from(path));
+            }
             "--json" => json = true,
             "--strict" if gc && !aggressive => policy.strict = true,
             "--aggressive" if gc => policy.strict = true,
@@ -880,14 +931,18 @@ pub fn report(gc: bool, args: &[&str]) -> Result<()> {
             _ => return Err(format!("unexpected option {arg}").into()),
         }
     }
+    if !extra.is_empty() && !json {
+        return Err("use rba status --json --path DIR".into());
+    }
     let recovery = aggressive
         .then(|| Recovery::new(&base, policy.reserve, requested))
         .transpose()?;
     let report = collect(&base, policy, mode, json, recovery.as_ref())?;
+    let target = if gc { None } else { default_target() };
     let external = if gc {
         Vec::new()
     } else {
-        external(default_target())
+        external(target.clone())
     };
     let available = super::storage::available(&base).ok();
     let selected = report.total - report.remaining;
@@ -897,6 +952,16 @@ pub fn report(gc: bool, args: &[&str]) -> Result<()> {
         .and_then(|goal| available.map(|n| n >= goal.target));
     if json {
         let mut out = as_json(&report, policy, mode, available, &external);
+        if !gc {
+            usage::status(&mut out, &report, &extra, target.as_deref());
+            if out["possible_duplicates"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+            {
+                let route = super::doctor::inspect(&base, policy, &["check"])?;
+                out["default_check"] = json!({"route":route["route"],"reason":route["reason"],"build_dir":route["build_dir"]});
+            }
+        }
         if let Some(goal) = &recovery {
             out["strategy"] = json!("free_space");
             out["target_free_bytes"] = json!(goal.target);
@@ -904,11 +969,25 @@ pub fn report(gc: bool, args: &[&str]) -> Result<()> {
             out["target_deficit_bytes"] = json!(available.map(|n| goal.target.saturating_sub(n)));
             out["target_met"] = json!(met);
             if !mode.write() {
-                out["estimated_shortfall_bytes"] = json!(goal.deficit().saturating_sub(selected));
+                out["estimated_shortfall_bytes"] = json!(
+                    out["estimated_reclaimable_bytes"]
+                        .as_u64()
+                        .map(|n| goal.deficit().saturating_sub(n))
+                );
             }
         }
         println!("{out}");
     } else {
+        if mode == Mode::Preview {
+            let mut out = json!({"complete":report.errors.is_empty()});
+            if let Some(bytes) = report.selection.preview(&mut out, selected) {
+                println!(
+                    "Estimated reclaimable: {bytes} bytes. Verify actual free space after collection."
+                );
+            } else {
+                println!("Estimated reclaimable: unknown");
+            }
+        }
         if let Some(goal) = &recovery {
             println!(
                 "One-time free space goal {:.1} MiB, initially short {:.1} MiB. Idle recent caches are eligible.",

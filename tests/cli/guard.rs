@@ -1,0 +1,209 @@
+use super::*;
+
+fn guard(s: &Sandbox) -> Command {
+    // Each guard can fit comfortably by itself, but two cannot start even
+    // before the first writes anything. No actual pressure on the test host.
+    let free = fs2::statvfs(&s.0).unwrap().available_space() >> 20;
+    let peak = (free * 3 / 4).to_string();
+    let mut cmd = s.rba(&["guard", "--peak-mib", &peak, "--json"]);
+    cmd.env("TMPDIR", &s.0);
+    cmd
+}
+
+fn ready(s: &Sandbox) {
+    for _ in 0..300 {
+        if s.0.join("ready").is_file() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("guard did not start child");
+}
+
+#[test]
+fn monitor_preserves_non_utf8_args_exit_stdout_stderr_and_coalesces_devices() {
+    use std::os::unix::ffi::OsStrExt;
+    let s = Sandbox::new();
+    let out = s
+        .rba(&[
+            "observe",
+            "--json",
+            "--path",
+            ".",
+            "--interval-ms",
+            "100",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s' \"$1\"; echo child >&2; sleep 0.3; exit 17",
+            "secret-marker",
+        ])
+        .env("TMPDIR", &s.0)
+        .arg(std::ffi::OsStr::from_bytes(b"plain \xff"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(17));
+    assert_eq!(out.stdout, b"plain \xff");
+    let log = text(&out.stderr);
+    assert!(log.contains("child") && !log.contains("secret-marker"));
+    let summary: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(summary["event"], "rba.disk_summary");
+    assert_eq!(summary["volumes"].as_array().unwrap().len(), 1);
+    assert!(summary["volumes"][0]["samples"].as_u64().unwrap() >= 3);
+    assert!(!s.0.join("cache").exists());
+}
+
+#[test]
+fn guard_rejects_overlap_then_waits_and_reuses_nested_budget() {
+    let s = Sandbox::new();
+    let mut first = guard(&s)
+        .args(["--", "sh", "-c", "touch ready; read line || :"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    ready(&s);
+    let refused = guard(&s).args(["--", "touch", "blocked"]).output().unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    let event: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(event["event"], "rba.guard_refused");
+    assert_eq!(event["started"], false);
+    assert!(text(&refused.stderr).contains("insufficient space"));
+    assert!(!s.0.join("blocked").exists());
+    let mut queued = guard(&s)
+        .args(["--wait-secs", "5", "--", "touch", "admitted"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(queued.try_wait().unwrap().is_none());
+    drop(first.stdin.take());
+    assert!(first.wait().unwrap().success());
+    assert!(queued.wait().unwrap().success());
+    assert!(s.0.join("admitted").exists());
+    let inner = guard(&s);
+    ok(guard(&s)
+        .args(["--", RBA])
+        .args(inner.get_args())
+        .args(["--", "true"]));
+}
+
+#[test]
+fn killed_wrapper_keeps_live_child_covered_then_recovers() {
+    let s = Sandbox::new();
+    let mut first = guard(&s)
+        .args(["--", "sh", "-c", "touch ready; read line || :"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    ready(&s);
+    let input = first.stdin.take();
+    first.kill().unwrap();
+    first.wait().unwrap();
+    assert_eq!(
+        guard(&s)
+            .args(["--", "true"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    drop(input);
+    ok(guard(&s).args(["--wait-secs", "5", "--", "true"]));
+}
+
+#[test]
+fn term_to_wrapper_reaches_child_and_releases_space() {
+    let s = Sandbox::new();
+    let mut first = guard(&s)
+        .args(["--", "sh", "-c", "touch ready; exec sleep 4"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    ready(&s);
+    ok(s.cmd("kill").args(["-TERM", &first.id().to_string()]));
+    assert_eq!(first.wait().unwrap().code(), Some(143));
+    ok(guard(&s).args(["--", "true"]));
+}
+
+#[test]
+fn guard_fails_closed_on_unreadable_or_invalid_input() {
+    let s = Sandbox::new();
+    fs::write(s.0.join("file"), "x").unwrap();
+    for args in [
+        &["guard", "--peak-mib", "1", "--path", "file/child"][..],
+        &["guard", "--peak-mib", "0"],
+        &["guard", "--peak-mib", "18446744073709551615"],
+        &["guard", "--peak-mib", "2", "--min-free-mib", "999999999"],
+        &["observe", "--interval-ms", "1"],
+        &["observe", "--peak-mib", "1"],
+    ] {
+        let out = s
+            .rba(args)
+            .args(["--", "touch", "started"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?} {out:?}");
+    }
+    assert!(!s.0.join("started").exists());
+    let out = ok(&mut s.rba(&["observe", "--json", "--path", "file/child", "--", "true"]));
+    let summary: Value = serde_json::from_str(text(&out.stderr).lines().last().unwrap()).unwrap();
+    assert_eq!(summary["complete"], false);
+}
+
+#[test]
+fn simultaneous_small_guards_share_the_filesystem_when_space_allows() {
+    let s = Sandbox::new();
+    let tasks: Vec<_> = (0..8)
+        .map(|_| {
+            s.rba(&["guard", "--peak-mib", "1", "--json", "--", "sleep", "0.05"])
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in tasks {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    }
+}
+
+#[test]
+fn wrapped_cargo_keeps_its_private_route_and_json_stream() {
+    let s = Sandbox::new();
+    let root = s.workspace("core");
+    let mut cmd = s.rba(&[
+        "guard",
+        "--json",
+        "--peak-mib",
+        "1",
+        "--",
+        RBA,
+        "cargo",
+        "check",
+        "--workspace",
+        "--message-format=json",
+    ]);
+    cmd.current_dir(&root);
+    for attempt in 0..2 {
+        let out = ok(&mut cmd);
+        let messages = text(&out.stdout)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(messages.last().unwrap()["reason"], "build-finished");
+        assert!(
+            messages
+                .iter()
+                .filter(|m| m["reason"] == "compiler-artifact")
+                .all(|m| m["fresh"] == (attempt == 1))
+        );
+        let summary: Value =
+            serde_json::from_str(text(&out.stderr).lines().last().unwrap()).unwrap();
+        assert_eq!(summary["event"], "rba.disk_summary");
+    }
+    assert!(s.slot(&root).join("build").is_dir());
+    assert!(!root.join("target/debug/deps").exists());
+}

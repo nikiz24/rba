@@ -91,6 +91,31 @@ rba cargo test --workspace --locked # 交付前按项目要求全测
 
 确认预览合适后，用 `rba storage --strict --max-mib 4096` 保存。严格模式会在构建结束后检查预算，最近使用过的缓存也可能被清理。构建中可能临时超出预算。用 `rba storage --reset` 恢复默认限制。
 
+## Rust 核心与移动端、前端构建
+
+大型构建结束前可能已经释放临时文件。想知道运行期间最低还剩多少空间，用 `observe` 包裹项目原有命令。多个 AI 可能同时启动大型构建时，再用 `guard` 协调启动。
+
+```sh
+rba observe --json -- pnpm run build
+rba observe --json -- ./gradlew assembleDebug
+rba guard --peak-mib 2048 --min-free-mib 1024 --wait-secs 60 -- xcodebuild build
+rba status --json --path web/node_modules --path android/app/build
+```
+
+示例为每个检测到的文件系统预留 **2 GiB 新增峰值**，同时保留 **1 GiB 空闲**。若其他任务已预留这部分空间，最多等待 60 秒。请按实际项目调整。Unix 上只有共用 `RBA_HOME` 的 `guard` 任务参与协调，其他进程仍能写盘。两个包装命令均不主动清理、不重定向 Cargo，外部统计目录始终只读。
+
+<details>
+<summary>给 AI 的使用建议</summary>
+
+- 从实际调用目录运行 `rba doctor --json -- cargo check --manifest-path rust/Cargo.toml`。默认使用原生路径。需要私有缓存时，为诊断和 `rba cargo` 同时设置 `RBA_MANIFEST_PRIVATE=1`。显式目录覆盖、已有原生产物等情况仍可保留原生路径。
+- 子进程保留自己的输入输出。使用 `--json` 时，从标准错误流中筛选 `rba.disk_summary`，查看各卷的 `min_bytes`、`max_drop_bytes` 和 `complete`。读数包含其他进程的写入，短时尖峰可能漏采。拒绝启动时 `guard` 返回 2。其他磁盘上的输出可用 `--path DIR` 补充。
+- GC 预览中的 `selected_bytes` 表示选中文件的逻辑长度。用 `estimated_reclaimable_bytes` 查看扣除外部硬链接后的分配块估算，未知时为 `null`。回收后重新读取实际余量。
+- 缺少 Git 基线时，用 `rba plan --changes-json changes.json --json` 预览完整变更清单对应的 Rust 测试范围。保留应用和 CI 测试。用 `rba reuse --nested --find normalize --json` 查找内联模块函数和简单的 `impl` 方法。
+
+详见[磁盘监测与并发构建](docs/reference.zh-CN.md#监测与协调跨端构建)。
+
+</details>
+
 ## 共享演示
 
 在 RBA 仓库根目录运行[离线对照脚本](examples/check-sharing.sh)。脚本创建临时项目，分别跑两个应用自己的测试，读取 Cargo 的 `fresh` 标记确认依赖是否复用。你原来的设置保持不变。

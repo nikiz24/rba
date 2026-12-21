@@ -32,22 +32,27 @@ fn predict(
     info: &mut Value,
     args: &[&str],
 ) -> Result<(&'static str, String)> {
-    if !crate::manageable(args) {
-        return Ok((
-            "native",
-            "explicit Cargo options or unmanaged command".into(),
-        ));
-    }
-    if !env::current_dir()?
-        .ancestors()
-        .any(|dir| dir.join("Cargo.toml").is_file())
-    {
-        return Ok(("none", "no Cargo.toml found".into()));
-    }
-    if explicit_location() {
-        return Ok(("native", "explicit Cargo directory".into()));
-    }
-    let mut layout = Layout::query()?;
+    let manifest = !crate::manageable(args);
+    let mut layout = if manifest {
+        match super::manifest::resolve(args, info) {
+            Ok(layout) => layout,
+            Err(code) => {
+                info["reason_code"] = json!(code);
+                return Ok(("native", code.replace('_', " ")));
+            }
+        }
+    } else {
+        if !env::current_dir()?
+            .ancestors()
+            .any(|dir| dir.join("Cargo.toml").is_file())
+        {
+            return Ok(("none", "no Cargo.toml found".into()));
+        }
+        if explicit_location() {
+            return Ok(("native", "explicit Cargo directory".into()));
+        }
+        Layout::query()?
+    };
     info["workspace"] = json!(layout.root);
     if !layout.standard {
         return Ok(("native", "custom Cargo layout".into()));
@@ -59,11 +64,16 @@ fn predict(
     check_owner(&private, &owner)?;
     let existing = real_dir(&private.join("build"));
     if !existing && has_native_build(&layout.root, args) {
+        info["reason_code"] = json!("native_intermediates");
         info["build_dir"] = json!(layout.root.join("target"));
         return Ok(("native", "existing native intermediates".into()));
     }
     policy.check(base)?;
     info["build_dir"] = json!(private.join("build"));
+    if manifest {
+        info["reason_code"] = json!("private_manifest_path");
+        return Ok(("private", "explicit private manifest cache".into()));
+    }
     if existing {
         return Ok(("private", "existing private build".into()));
     }
@@ -128,6 +138,9 @@ pub(super) fn inspect(base: &Path, policy: Policy, args: &[&str]) -> Result<Valu
         _ => None,
     };
     info["cache_busy"] = json!(busy);
+    if info["reason_code"].is_null() {
+        info["reason_code"] = json!(route);
+    }
     info["route"] = json!(route);
     info["reason"] = json!(reason);
     Ok(info)
