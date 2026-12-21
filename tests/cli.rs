@@ -14,6 +14,8 @@ const RBA: &str = env!("CARGO_BIN_EXE_rba");
 mod agents;
 #[path = "cli/alerts.rs"]
 mod alerts;
+#[path = "cli/apps.rs"]
+mod apps;
 #[path = "cli/compat.rs"]
 mod compat;
 #[path = "cli/editor.rs"]

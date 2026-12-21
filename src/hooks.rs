@@ -31,15 +31,23 @@ pub fn session() -> Result<()> {
 fn session_message(input: &Value) -> Option<String> {
     if input["hook_event_name"] == "SessionStart"
         && let Some(cwd) = input["cwd"].as_str()
-        && std::path::Path::new(cwd)
-            .ancestors()
-            .any(|p| p.join("Cargo.toml").is_file())
     {
-        let mut message = String::from(
-            "Honor Cargo scopes and CI. Try 'rba test --affected' or 'rba plan --json'. Avoid routine cargo clean. Review 'rba reuse --json'.",
-        );
+        let dir = std::path::Path::new(cwd);
+        let cargo = dir.ancestors().any(|p| p.join("Cargo.toml").is_file());
+        let mixed = crate::apps::mixed_root(dir, cargo);
+        if !cargo && !mixed {
+            return None;
+        }
+        let mut message = if mixed {
+            String::from(
+                "Mixed Rust app. Preview 'rba plan --apps --json' at the repo root. Keep app tests and CI. Check 'rba guard --help' before large parallel builds.",
+            )
+        } else {
+            String::from(
+                "Honor Cargo scopes and CI. Try 'rba test --affected' or 'rba plan --json'. Avoid routine cargo clean. Review 'rba reuse --json'.",
+            )
+        };
         if let Ok(base) = crate::cache::root() {
-            let dir = std::path::Path::new(cwd);
             if let Ok(Some(parent)) = crate::share::configured(&base)
                 && dir.starts_with(parent)
             {

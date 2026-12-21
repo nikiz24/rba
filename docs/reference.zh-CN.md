@@ -187,6 +187,50 @@ rba consumers ./common --json
 
 ## 监测与协调跨端构建
 
+### 在应用根目录给验证任务排序
+
+```sh
+rba plan --apps --json
+rba plan --apps --base origin/main --json
+printf '%s\n' '["apps/web/src/view.ts"]' | rba plan --apps --changes-json - --json
+rba status --apps --json
+```
+
+默认在 Git 根目录使用工作树变更和未跟踪文件。使用 `--apps --changes-json` 时，路径相对于当前应用根目录，包含跨端改动以及重命名的两侧。普通 `plan --changes-json` 仍按 Rust 工作区解析。输入不可用时查看 `change_error`。Rust 核心、共享输入、未知归属、变更清单缺失或扫描不完整时，所有已识别组件都排在第一轮。
+
+`components` 列出每个组件的项目标记 `marker`、目录 `directory`、检查提示 `checks`、输出目录 `outputs` 和验证顺序 `priority`。先核对 `first`，再处理 `follow_up`。Web 提示只列出小型 `package.json` 中存在的常见脚本名。其他检查是需要核对的类别。输出不包含脚本正文，也不会执行它们。名称和目录关系无法证明依赖关系，必须保留原 CI 及项目指定的应用测试。该模式不适用于 `test --affected`。
+
+检测围绕常规布局与项目标记，包括 Cargo、Xcode、Swift Package、Gradle、Android、Tauri 和 Node 项目。最多查看 96 个目录、4096 个条目、64 个组件和 128 个输出目录，跳过依赖目录及构建产物内部。每份前端清单最多读取 64 KiB。查看 `discovery` 中的 `skipped` 和 `truncated`。自定义工程或共享依赖可能需要另行检查。`status --apps --json` 会额外遍历已识别的输出目录以统计大小，目录只读，不能交给 `gc` 删除。`storage --json` 仍只读取文件系统计数。
+
+### 启动前只读预检
+
+```sh
+rba guard --apps --peak-mib 2048 --temp-peak-mib 256 --min-free-mib 512 --dry-run --json
+rba guard --apps --peak-mib 2048 --temp-peak-mib 256 --min-free-mib 512 --wait-secs 30 -- pnpm run build
+```
+
+预检结果写入标准输出，不启动子进程、不创建目录、不登记预留、不移除过期记录。预检不接受 `--wait-secs`。判断依据是 `can_start`，而非仅看退出码。
+
+| 判断 | AI 处理建议 |
+| --- | --- |
+| `true` | 当前预算足够。用相同参数的实际 `guard` 启动，仍会在锁内重新核对 |
+| `false` | 查看哪个卷的 `shortfall_bytes` 大于零。有活跃预留时可限时等待，独立临时卷不足时核实临时文件峰值 |
+| `null` | 检查不完整，返回 2。先核对路径、权限、扫描范围与注册锁 |
+
+`--temp-peak-mib` 只调整临时目录角色的预计增量，必须为正数。多种角色同盘时取最大估计值，输入应覆盖该盘所有并行写入合计。使用 `--apps` 时只加入已存在的常规输出目录，额外挂载的自定义目录请用 `--path`。扫描不完整时，带 `--apps` 的 `guard` 会拒绝启动。未同时参与协调的写入、共享底层空间和配置外的路径仍需另行考虑。
+
+### 可重复的跨端验证
+
+[验证脚本](../examples/check-apps.sh)在临时目录生成一个无外部依赖的 Rust 核心，退出时移除示例。先准备相应的 Rust 标准库目标。脚本本身不安装工具。
+
+| 运行命令 | 环境与验证边界 |
+| --- | --- |
+| `sh examples/check-apps.sh web` | `wasm32-unknown-unknown` 和 Node，实际调用 Wasm 导出函数并检查结果 |
+| `sh examples/check-apps.sh ios` | `aarch64-apple-ios`、`aarch64-apple-ios-sim` 和 `ar`，只验证静态库和构建复用，仍需 Xcode 链接与设备验证 |
+| `sh examples/check-apps.sh android` | Linux x86_64、`aarch64-linux-android`、JDK、Android SDK 和 NDK。用 [NDK Clang](https://developer.android.com/ndk/guides/other_build_systems) 链接 ARM64 动态库，检查 JNI 符号，用 [D8](https://developer.android.com/tools/d8) 和 [AAPT2](https://developer.android.com/tools/aapt2) 生成未签名 APK 并核对库内容。不执行签名和设备安装 |
+
+### 运行期间观测
+
 只在需要观察峰值或限制并发的任务上包裹原有命令。没有后台服务，普通 Cargo 命令和钩子不会自动采样。以下示例在各自应用目录运行。
 
 ```sh

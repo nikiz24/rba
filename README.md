@@ -93,6 +93,18 @@ If that preview looks right, `rba storage --strict --max-mib 4096` saves the pol
 
 ## Rust in a mobile or web app
 
+**Start at the repository root**, even if Cargo lives in a subdirectory.
+
+```sh
+rba plan --apps --json                   # Decide what to verify first
+rba status --apps --json                 # Measure existing local output trees
+rba guard --apps --peak-mib 2048 --temp-peak-mib 256 --dry-run --json
+```
+
+If only a web source file changed, the plan puts the web checks first. A Rust core change brings all detected clients into the first round. The plan only orders checks. Keep every required CI job. Detection uses common layout markers and can miss custom integrations.
+
+The dry run prints `can_start` and per-filesystem shortfalls without starting a process or claiming space. Here a separate temporary disk needs 256 MiB. A disk shared with the project uses the larger 2 GiB estimate. A real guard checks again before starting.
+
 Start with the command your project already runs. Use `observe` to catch a temporary drop in free space that disappears before the build ends. Add `guard` when several agents could start large builds at once.
 
 ```sh
@@ -107,6 +119,8 @@ The example guard budgets **2 GiB of new writes** and keeps **1 GiB free** on ea
 <details>
 <summary>Agent workflow and output fields</summary>
 
+- With `--apps`, `plan` lists suggested checks and existing output paths. `status` measures them on demand. `observe` and `guard` include their filesystems. Use `--path` for custom output locations. The [cross-platform example](examples/check-apps.sh) builds a Rust core for Node/WebAssembly, Apple devices and simulators, or a Linux Android NDK toolchain.
+- In a dry run, read stdout even on exit 0. `can_start=false` means budget pressure. An incomplete check reports `can_start=null` and exits 2. Review `active_peak_bytes`, `shortfall_bytes` and `roles` before scheduling more work.
 - In a mixed repo, try `rba doctor --json -- cargo check --manifest-path rust/Cargo.toml` from the actual build directory. The default is native. Set `RBA_MANIFEST_PRIVATE=1` for both doctor and `rba cargo` to opt into verified private layouts. Explicit overrides and existing native intermediates can keep the native route.
 - Both wrappers inherit the child’s streams. With `--json`, read RBA events from stderr alongside build logs. Look for `rba.disk_summary`, per-volume `min_bytes`, `max_drop_bytes` and `complete`. Drops include other writes. Sampling can miss short spikes. A refused guard returns 2 before starting the command. Add `--path DIR` for outputs on other disks. Run `rba guard --help` for options.
 - In a GC preview, `selected_bytes` measures logical file lengths. Use `estimated_reclaimable_bytes` for a block-based estimate that excludes retained hard links. Null means unknown. Recheck real free space after cleanup.

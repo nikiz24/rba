@@ -901,12 +901,14 @@ pub fn report(gc: bool, args: &[&str]) -> Result<()> {
     let aggressive = gc && args.contains(&"--aggressive");
     let mut requested = None;
     let mut extra = Vec::new();
+    let mut apps = false;
     let mut options = args.iter().enumerate();
     while let Some((i, arg)) = options.next() {
         if *arg != "--path" && args[..i].contains(arg) {
             return Err("duplicate option".into());
         }
         match *arg {
+            "--apps" if !gc => apps = true,
             "--path" if !gc && extra.len() < 32 => {
                 let (_, path) = options
                     .next()
@@ -931,8 +933,12 @@ pub fn report(gc: bool, args: &[&str]) -> Result<()> {
             _ => return Err(format!("unexpected option {arg}").into()),
         }
     }
-    if !extra.is_empty() && !json {
-        return Err("use rba status --json --path DIR".into());
+    if (apps || !extra.is_empty()) && !json {
+        return Err("use rba status --json [--apps] [--path DIR]".into());
+    }
+    let discovery = apps.then(crate::apps::Discovery::scan).transpose()?;
+    if let Some(scan) = &discovery {
+        extra.extend(scan.outputs.iter().cloned());
     }
     let recovery = aggressive
         .then(|| Recovery::new(&base, policy.reserve, requested))
@@ -954,6 +960,15 @@ pub fn report(gc: bool, args: &[&str]) -> Result<()> {
         let mut out = as_json(&report, policy, mode, available, &external);
         if !gc {
             usage::status(&mut out, &report, &extra, target.as_deref());
+            if let Some(scan) = &discovery {
+                out["discovery"] = scan.summary();
+                if out["read_only"].is_null() {
+                    out["read_only"] = json!([]);
+                }
+                if !scan.complete() {
+                    out["complete"] = json!(false);
+                }
+            }
             if out["possible_duplicates"]
                 .as_array()
                 .is_some_and(|v| !v.is_empty())

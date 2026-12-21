@@ -79,3 +79,11 @@ jobs:
           )
           rba reuse "$pkg" --json
           sh "$pkg/examples/check-sharing.sh"
+      - name: Verify Android JNI packaging, iOS archives and WebAssembly
+        if: matrix.rust == 'stable'
+        run: |
+          export PATH="$RUNNER_TEMP/rba/bin:$PATH"
+          rustup target add wasm32-unknown-unknown aarch64-linux-android aarch64-apple-ios aarch64-apple-ios-sim
+          for platform in web ios android; do
+            sh examples/check-apps.sh "$platform"
+          done

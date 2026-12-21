@@ -207,3 +207,123 @@ fn wrapped_cargo_keeps_its_private_route_and_json_stream() {
     assert!(s.slot(&root).join("build").is_dir());
     assert!(!root.join("target/debug/deps").exists());
 }
+
+#[test]
+fn guard_preview_is_read_only_and_never_executes_the_payload() {
+    let s = Sandbox::new();
+    let mut cmd = s.rba(&[
+        "guard",
+        "--dry-run",
+        "--json",
+        "--peak-mib",
+        "3",
+        "--temp-peak-mib",
+        "1",
+        "--",
+        "touch",
+        "started",
+    ]);
+    let output = ok(cmd.env("TMPDIR", &s.0));
+    assert!(output.stderr.is_empty());
+    let forecast: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(forecast["can_start"], true);
+    assert_eq!(forecast["volumes"].as_array().unwrap().len(), 1);
+    assert_eq!(forecast["volumes"][0]["required_bytes"], 3 * 1024 * 1024);
+    assert!(!s.0.join("cache").exists());
+    assert!(!s.0.join("started").exists());
+    let no = ok(&mut s.rba(&["guard", "--json", "--dry-run", "--peak-mib", "999999999"]));
+    let detail: Value = serde_json::from_slice(&no.stdout).unwrap();
+    assert_eq!(detail["can_start"], false);
+    assert!(detail["volumes"][0]["shortfall_bytes"].as_u64().unwrap() > 0);
+    fs::write(s.0.join("file"), "x").unwrap();
+    let invalid = s
+        .rba(&[
+            "guard",
+            "--dry-run",
+            "--json",
+            "--peak-mib",
+            "1",
+            "--path",
+            "file/child",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    let view: Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert!(view["can_start"].is_null());
+    assert_eq!(view["complete"], false);
+    assert!(!s.0.join("cache").exists());
+}
+
+#[test]
+fn preview_accounts_for_live_guards_and_leaves_stale_records_alone() {
+    let s = Sandbox::new();
+    let mut child = guard(&s)
+        .args(["--", "sh", "-c", "touch ready; read line || :"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    ready(&s);
+    let stale =
+        s.0.join("cache/v1/reservations/00000000000000000000000000000000");
+    fs::write(&stale, "stale").unwrap();
+    let check =
+        || -> Value { serde_json::from_slice(&ok(guard(&s).arg("--dry-run")).stdout).unwrap() };
+    let during = check();
+    assert_eq!(during["can_start"], false);
+    let v = &during["volumes"][0];
+    assert_eq!(v["active_reservations"], 1);
+    assert_eq!(v["active_peak_bytes"], v["peak_bytes"]);
+    assert!(v["shortfall_bytes"].as_u64().unwrap() > 0);
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert_eq!(check()["can_start"], true);
+    assert_eq!(fs::read_to_string(stale).unwrap(), "stale");
+}
+
+#[test]
+fn temp_override_applies_to_a_separate_device_only() {
+    use std::os::unix::fs::MetadataExt;
+    let s = Sandbox::new();
+    let root = s.0.metadata().unwrap().dev();
+    let Some(temp) = ["/dev/shm", "/tmp", "/"]
+        .into_iter()
+        .find(|p| Path::new(p).metadata().is_ok_and(|m| m.dev() != root))
+    else {
+        return;
+    };
+    let preview = ok(s
+        .rba(&[
+            "guard",
+            "--dry-run",
+            "--peak-mib",
+            "7",
+            "--temp-peak-mib",
+            "2",
+            "--json",
+        ])
+        .env("TMPDIR", temp));
+    let out: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(out["volumes"].as_array().unwrap().len(), 2);
+    assert_eq!(out["volumes"][0]["peak_bytes"], 7 * 1024 * 1024);
+    assert_eq!(out["volumes"][1]["peak_bytes"], 2 * 1024 * 1024);
+    let result = ok(s
+        .rba(&[
+            "guard",
+            "--peak-mib",
+            "7",
+            "--temp-peak-mib",
+            "2",
+            "--json",
+            "--",
+            "true",
+        ])
+        .env("TMPDIR", temp));
+    let summary: Value =
+        serde_json::from_str(text(&result.stderr).lines().last().unwrap()).unwrap();
+    assert_eq!(
+        summary["volumes"][1]["peak_bytes"],
+        out["volumes"][1]["peak_bytes"]
+    );
+}

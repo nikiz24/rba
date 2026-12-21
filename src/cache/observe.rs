@@ -13,9 +13,13 @@ use std::{
 
 const HELP: &str = "rba observe [options] -- COMMAND [ARGS...]
 rba guard --peak-mib N [--wait-secs N] [options] -- COMMAND [ARGS...]
-Options: --path DIR (repeatable), --interval-ms 100..60000 (default 1000),
+rba guard --peak-mib N [--temp-peak-mib N] --dry-run [--json]
+Options: --apps (detect existing local outputs), --path DIR (repeatable),
+         --interval-ms 100..60000 (default 1000),
          --min-free-mib N, --json (events on stderr, child stdout untouched).
-Guard reserves the peak on each distinct detected filesystem with other guards.
+Guard reserves a peak per filesystem. --temp-peak-mib sets the peak for a
+separate temporary disk. A shared disk uses the larger of the two peaks.
+Dry run prints an advisory snapshot on stdout without reserving or running.
 Observe only samples. Neither wrapper runs GC or rewrites the child command.";
 
 #[derive(Default)]
@@ -52,7 +56,8 @@ pub(super) struct Volume {
     pub(super) device: Option<u64>,
     pub(super) path: PathBuf,
     pub(super) floor: u64,
-    roles: Vec<&'static str>,
+    pub(super) roles: Vec<&'static str>,
+    pub(super) peak: Option<u64>,
     samples: Samples,
     error: Option<String>,
 }
@@ -67,13 +72,16 @@ fn volumes(base: &Path, extra: &[PathBuf], floor: u64, reserve: u64) -> Result<V
         if device.is_some()
             && let Some(v) = result.iter_mut().find(|v| v.device == device)
         {
-            v.roles.push(role);
+            if !v.roles.contains(&role) {
+                v.roles.push(role);
+            }
             continue;
         }
         result.push(Volume {
             device,
             path,
             roles: vec![role],
+            peak: None,
             floor: if role == "cache" {
                 floor.max(reserve)
             } else {
@@ -124,7 +132,7 @@ impl Volume {
         json!({"path":self.path.to_string_lossy(),"roles":self.roles,"samples":s.count,
             "missing_samples":s.missing,"complete":s.missing==0,"error":self.error,
             "start_bytes":s.start,"min_bytes":s.minimum,"end_bytes":s.end,
-            "max_drop_bytes":s.drop_bytes(),"min_free_bytes":self.floor})
+            "max_drop_bytes":s.drop_bytes(),"min_free_bytes":self.floor,"peak_bytes":self.peak})
     }
 }
 
@@ -133,13 +141,12 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
         println!("{HELP}");
         return Ok(0);
     }
-    let sep = args.iter().position(|s| s == "--").ok_or(HELP)?;
-    let (program, argv) = args[sep + 1..].split_first().ok_or(HELP)?;
-    let mut cmd = Command::new(program);
-    cmd.args(argv);
+    let sep = args.iter().position(|s| s == "--").unwrap_or(args.len());
     let mut paths = Vec::new();
+    let mut apps = false;
     let (mut peak, mut floor, mut wait, mut interval) = (None, None, None, None);
-    let mut json = false;
+    let (mut json, mut dry_run, mut temp_peak) = (false, false, None);
+    let command = args.get(sep + 1..);
     let mut args = args[..sep].iter();
     while let Some(arg) = args.next() {
         let mut number =
@@ -150,6 +157,11 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
                 args.next().filter(|s| !s.is_empty()).ok_or(HELP)?,
             )),
             Some("--json") if !json => json = true,
+            Some("--apps") if !apps => apps = true,
+            Some("--dry-run") if guard && !dry_run => dry_run = true,
+            Some("--temp-peak-mib") if guard && temp_peak.is_none() => {
+                temp_peak = Some(mib(number()?)?)
+            }
             Some("--interval-ms") if interval.is_none() => interval = Some(number()?),
             Some("--min-free-mib") if floor.is_none() => floor = Some(mib(number()?)?),
             Some("--peak-mib") if guard && peak.is_none() => peak = Some(mib(number()?)?),
@@ -158,19 +170,78 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
         }
     }
     let interval = interval.unwrap_or(1000);
-    if !(100..=60000).contains(&interval) || guard && peak.unwrap_or_default() == 0 {
+    if !(100..=60000).contains(&interval)
+        || guard && peak.unwrap_or_default() == 0
+        || temp_peak == Some(0)
+        || dry_run && wait.is_some()
+    {
         return Err(HELP.into());
     }
     let base = super::root()?;
     let policy = Policy::load(&base)?;
+    let discovery = apps.then(crate::apps::Discovery::scan).transpose()?;
+    if let Some(scan) = &discovery {
+        paths.extend(scan.outputs.iter().cloned());
+        if guard && !scan.complete() {
+            if json {
+                let reason =
+                    "incomplete app discovery. Supply explicit --path options instead of --apps";
+                if dry_run {
+                    println!(
+                        "{}",
+                        json!({"mode":"preview","complete":false,"can_start":null,"reason":reason,"discovery":scan.summary(),"volumes":[]})
+                    );
+                } else {
+                    eprintln!(
+                        "{}",
+                        json!({"event":"rba.guard_refused","started":false,"exit_code":2,"reason":reason,"discovery":scan.summary()})
+                    );
+                }
+                return Ok(2);
+            }
+            return Err("incomplete app discovery, use explicit --path options".into());
+        }
+    }
     let mut volumes = volumes(&base, &paths, floor.unwrap_or(0), policy.reserve)?;
+    if let Some(main) = peak {
+        for v in &mut volumes {
+            v.peak = Some(
+                v.roles
+                    .iter()
+                    .map(|role| {
+                        if *role == "temp" {
+                            temp_peak.unwrap_or(main)
+                        } else {
+                            main
+                        }
+                    })
+                    .max()
+                    .unwrap_or(main),
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    if guard {
+        return Err("guard requires Unix filesystem identity and locking".into());
+    }
+    #[cfg(unix)]
+    if dry_run {
+        return super::reservation::preview(
+            &base,
+            &volumes,
+            json,
+            discovery.as_ref().map(|s| s.summary()),
+        );
+    }
+    let (program, argv) = command.and_then(|c| c.split_first()).ok_or(HELP)?;
+    let mut cmd = Command::new(program);
+    cmd.args(argv);
     let start = Instant::now();
     #[cfg(unix)]
     let _lease = if let Some(peak) = peak {
         match super::reservation::acquire(
             &base,
             &volumes,
-            peak,
             Duration::from_secs(wait.unwrap_or(0)),
             &mut cmd,
         ) {
@@ -188,10 +259,6 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
     } else {
         None
     };
-    #[cfg(not(unix))]
-    if guard {
-        return Err("guard requires Unix filesystem identity and locking".into());
-    }
     let waited = start.elapsed();
     let mut sample = || {
         for volume in &mut volumes {
@@ -206,7 +273,8 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
         eprintln!(
             "{}",
             json!({"event":"rba.disk_summary","exit_code":code,"peak_bytes":peak,
-            "wait_ms":waited.as_millis(),"complete":volumes.iter().all(|v|v.samples.missing==0),
+            "wait_ms":waited.as_millis(),"complete":volumes.iter().all(|v|v.samples.missing==0) && discovery.as_ref().is_none_or(|d|d.complete()),
+            "discovery":discovery.as_ref().map(|d|d.summary()),
             "volumes":volumes.iter().map(Volume::summary).collect::<Vec<_>>() })
         );
     } else {

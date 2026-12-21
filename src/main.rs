@@ -1,4 +1,5 @@
 mod agents;
+mod apps;
 mod cache;
 mod hooks;
 mod ide;
@@ -25,13 +26,15 @@ const HELP: &str = "Rust Build Assistant — Cargo proxy for coding agents
   rba instructions                    print portable instructions for coding agents
   rba cargo <command> [args...]       preserve Cargo's target and test selection
   rba plan [--base REV | --changes-json FILE] [--json]  preview affected packages
+  rba plan --apps [--json]            prioritize Rust, Apple, Android and web checks
   rba test --affected [--base REV]    run selected packages and report build reuse
   rba ide [--vscode | --lsp]          print rust-analyzer settings without editing files
   rba ui [--no-open | --export FILE]  launch local dashboard or save offline snapshot
   rba doctor [--json] [-- cargo ...]  predict a build route without running it
   rba observe [options] -- CMD ...   sample disk space while running any build
   rba guard --peak-mib N [options] -- CMD ...  reserve space with other guards
-  rba status [--json [--path DIR]...]  report usage, optional read-only directories
+  rba guard --peak-mib N --dry-run --json  check free space and active reservations
+  rba status [--json [--apps] [--path DIR]...]  report usage, optional read-only directories
   rba storage [--json]                show policy and a quick disk snapshot with --json
   rba storage --alerts auto|always|off  control disk notices in hooks independently of GC
   rba storage --strict --max-mib N [--min-free-mib N]
@@ -107,9 +110,9 @@ fn run() -> Result<i32> {
         ["consumers", rest @ ..] => share::consumers(&cache::root()?, rest)?,
         ["gc", "--auto"] => cache::automatic()?,
         ["gc", args @ ..] => cache::report(true, args)?,
-        ["plan", options @ ..] => plan::select(options, false)?.print(),
+        ["plan", options @ ..] => plan::preview(options)?,
         ["test", "--affected", options @ ..] => {
-            let plan = plan::select(options, true)?;
+            let plan = plan::for_test(options)?;
             plan.print();
             let mut args = plan.args.iter().map(String::as_str).collect::<Vec<_>>();
             args.push("--message-format=json-render-diagnostics");

@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     io::Read,
     path::{Component, Path},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 struct Packages {
@@ -46,9 +46,17 @@ impl Plan {
     }
 }
 
-pub fn select(options: &[&str], execute: bool) -> Result<Plan> {
+struct Options<'a> {
+    base: Option<&'a str>,
+    changes: Option<&'a str>,
+    apps: bool,
+    json: bool,
+}
+
+fn parse<'a>(options: &[&'a str], execute: bool) -> Result<Options<'a>> {
     let mut base = None;
     let mut changes = None;
+    let mut apps = false;
     let mut json = false;
     let mut iter = options.iter();
     while let Some(&arg) = iter.next() {
@@ -64,9 +72,47 @@ pub fn select(options: &[&str], execute: bool) -> Result<Plan> {
                 base = Some(revision);
             }
             "--json" if !execute && !json => json = true,
+            "--apps" if !execute && !apps => apps = true,
             _ => return Err(format!("unexpected option: {arg}").into()),
         }
     }
+    Ok(Options {
+        base,
+        changes,
+        apps,
+        json,
+    })
+}
+
+pub fn preview(options: &[&str]) -> Result<()> {
+    let opts = parse(options, false)?;
+    if opts.apps {
+        let source = if opts.changes.is_some() {
+            "explicit"
+        } else {
+            "git"
+        };
+        let inputs = match opts.changes {
+            Some(path) => read_changes(path),
+            None => app_changes(opts.base),
+        };
+        return crate::apps::preview(inputs, source, opts.json);
+    }
+    select(opts).print();
+    Ok(())
+}
+
+pub fn for_test(options: &[&str]) -> Result<Plan> {
+    Ok(select(parse(options, true)?))
+}
+
+fn select(opts: Options<'_>) -> Plan {
+    let Options {
+        base,
+        changes,
+        json,
+        ..
+    } = opts;
     let mut layout = None;
     let selection = match changes {
         Some(path) => explicit(path, &mut layout),
@@ -84,17 +130,27 @@ pub fn select(options: &[&str], execute: bool) -> Result<Plan> {
     } else {
         args.push("--workspace".to_string());
     }
-    Ok(Plan {
+    Plan {
         packages,
         args,
         reason,
         source: if changes.is_some() { "explicit" } else { "git" },
         json,
         layout,
-    })
+    }
 }
 
 fn explicit(path: &str, layout: &mut Option<Layout>) -> Result<(Packages, String)> {
+    let paths = read_changes(path)?;
+    classify(
+        None,
+        "explicit changes",
+        paths.iter().map(String::as_str),
+        layout,
+    )
+}
+
+fn read_changes(path: &str) -> Result<Vec<String>> {
     const LIMIT: u64 = 1024 * 1024;
     let reader: Box<dyn Read> = if path == "-" {
         Box::new(std::io::stdin())
@@ -119,25 +175,70 @@ fn explicit(path: &str, layout: &mut Option<Layout>) -> Result<(Packages, String
     {
         return Err("invalid workspace-relative change list".into());
     }
-    classify(
-        None,
-        "explicit changes",
-        paths.iter().map(String::as_str),
-        layout,
-    )
+    Ok(paths)
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").args(args).current_dir(root).output()?;
-    if !out.status.success() {
+    // Drop the pipe as soon as the limit is hit and reap Git. A dependency
+    // tree accidentally tracked as untracked input can contain many GB.
+    const LIMIT: u64 = 1024 * 1024;
+    let mut child = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut bytes = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes);
+    let status = child.wait()?;
+    read?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("Git output exceeds 1 MiB".into());
+    }
+    if !status.success() {
         return Err("Git baseline or change list unavailable".into());
     }
-    Ok(String::from_utf8(out.stdout)?)
+    Ok(String::from_utf8(bytes)?)
 }
 
 fn affected(base: Option<&str>, layout: &mut Option<Layout>) -> Result<(Packages, String)> {
     let git_root = git(Path::new("."), &["rev-parse", "--show-toplevel"])?;
     let root = Path::new(git_root.trim_end());
+    let (point, diff, extra) = git_changes(root, base)?;
+    let paths = diff
+        .split_terminator('\0')
+        .chain(extra.split_terminator('\0'));
+    classify(Some(root), &point, paths, layout)
+}
+
+fn app_changes(base: Option<&str>) -> Result<Vec<String>> {
+    let root = std::env::current_dir()?;
+    if Path::new(git(&root, &["rev-parse", "--show-toplevel"])?.trim_end()) != root {
+        return Err("run from the Git root or supply --changes-json".into());
+    }
+    let (_, diff, extra) = git_changes(&root, base)?;
+    if diff.len() + extra.len() > 1024 * 1024 {
+        return Err("change list exceeds 1 MiB".into());
+    }
+    let paths: Vec<_> = diff
+        .split_terminator('\0')
+        .chain(extra.split_terminator('\0'))
+        .take(16385)
+        .map(String::from)
+        .collect();
+    if paths.len() > 16384 {
+        return Err("too many changes".into());
+    }
+    Ok(paths)
+}
+
+fn git_changes(root: &Path, base: Option<&str>) -> Result<(String, String, String)> {
     let point = if let Some(rev) = base {
         let commit = git(
             root,
@@ -159,11 +260,7 @@ fn affected(base: Option<&str>, layout: &mut Option<Layout>) -> Result<(Packages
         &["diff", "--name-only", "--no-renames", "-z", &point, "--"],
     )?;
     let extra = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    // No dependency resolution for a clean tree or a known workspace-wide input.
-    let paths = diff
-        .split_terminator('\0')
-        .chain(extra.split_terminator('\0'));
-    classify(Some(root), &point, paths, layout)
+    Ok((point, diff, extra))
 }
 
 fn classify<'a>(
