@@ -34,6 +34,13 @@ mod ui;
 #[path = "cli/sharing.rs"]
 mod sharing;
 
+#[cfg(unix)]
+#[path = "cli/pool.rs"]
+mod pool;
+#[cfg(unix)]
+#[path = "cli/resources.rs"]
+mod resources;
+
 struct Sandbox(PathBuf);
 
 impl Sandbox {
@@ -45,7 +52,7 @@ impl Sandbox {
             INDEX.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&dir).unwrap();
-        Self(dir)
+        Self(dir.canonicalize().unwrap())
     }
 
     fn cmd(&self, program: &str) -> Command {

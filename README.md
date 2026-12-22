@@ -131,6 +131,8 @@ The example guard budgets **2 GiB of new writes** and keeps **1 GiB free** on ea
 
 </details>
 
+[Unix resource scheduling and trusted checks](docs/guard-and-pool.md) covers job and memory budgets, cold and warm disk estimates, stage timings and explicit offline check batches.
+
 ## Sharing demo
 
 Run this [offline comparison](examples/check-sharing.sh) from the RBA checkout. It creates temporary projects, runs each app’s own test and checks Cargo’s `fresh` flag. Your settings stay unchanged.

@@ -598,3 +598,30 @@ fn event_limit_reached_during_build_preserves_complete_lines_and_child_status() 
     assert_eq!(records.len(), 2);
     assert!(records.iter().all(|r| r["event"] == "rba.disk_pressure"));
 }
+
+#[test]
+fn lifecycle_limit_counts_every_remaining_json_line() {
+    let s = Sandbox::new();
+    let observe = |file: &str, child: &str| {
+        s.rba(&[
+            "observe",
+            "--events-file",
+            file,
+            "--lifecycle",
+            "--",
+            "sh",
+            "-c",
+            child,
+        ])
+    };
+    ok(&mut observe("baseline", "true"));
+    let mut limited = observe("limited", "touch started");
+    file_size_limit(
+        &mut limited,
+        fs::metadata(s.0.join("baseline")).unwrap().len() - 10,
+    );
+    let out = limited.output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stderr).contains("after initial sampling"));
+    assert!(!s.0.join("started").exists());
+}

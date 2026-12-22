@@ -194,6 +194,18 @@ pub struct Shared {
 }
 
 impl Shared {
+    #[cfg(unix)]
+    pub(crate) fn explicit(
+        owner: String,
+        wrapper: PathBuf,
+        bindings: BTreeMap<String, PathBuf>,
+    ) -> Self {
+        Self {
+            owner,
+            wrapper,
+            bindings,
+        }
+    }
     // Reserve each local crate name for one source tree. Appending immutable
     // bindings permits partial overlap without mixing unrelated same-name code.
     pub fn bind(&self, pool: &Path, persist: bool) -> Result<()> {

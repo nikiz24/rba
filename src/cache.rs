@@ -7,7 +7,9 @@ mod locks;
 mod manifest;
 pub(crate) mod observe;
 #[cfg(unix)]
-mod reservation;
+pub(crate) mod pool;
+#[cfg(unix)]
+pub(crate) mod reservation;
 mod space;
 mod storage;
 pub(crate) use alerts::hint as disk_hint;

@@ -1,7 +1,15 @@
 //! Cooperative admission for explicit guards. No shared counter to repair on
 //! crash. Each live reservation is a locked file, serialized by a directory lock.
-use super::{MIB, observe::Volume, real_dir, space};
+use super::{
+    MIB,
+    observe::{Options, Volume},
+    real_dir, space,
+};
+mod resources;
+mod warm;
 use crate::Result;
+pub(crate) use resources::configure;
+use resources::{Ticket, sidecar};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -19,6 +27,48 @@ type Claims = Vec<(u64, u64, u64)>; // device, incremental peak, free-space floo
 pub(super) struct Lease {
     file: File,
     path: PathBuf,
+    receipt: Option<warm::Receipt>,
+}
+fn clear(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)?;
+    let _ = fs::remove_file(path.with_extension("overlap"));
+    let _ = fs::remove_file(path.with_file_name(format!(
+        "res-{}",
+        path.file_name().unwrap().to_string_lossy()
+    )));
+    Ok(())
+}
+
+impl Lease {
+    pub(super) fn valid(&self, opts: &Options) -> bool {
+        self.receipt.as_ref().is_none_or(|r| r.valid(opts))
+    }
+    pub(super) fn finish(
+        &mut self,
+        opts: &Options,
+        volumes: &[Volume],
+        success: bool,
+    ) -> Result<bool> {
+        let gate = File::open(self.path.parent().unwrap())?;
+        if self.receipt.is_none() {
+            return Ok(self.path.with_extension("overlap").try_exists()?);
+        }
+        let start = Instant::now();
+        loop {
+            match gate.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_millis(150) => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let overlap = self.path.with_extension("overlap").try_exists()?;
+        if success && let Some(receipt) = self.receipt.take() {
+            receipt.finish(opts, volumes, overlap)?;
+        }
+        Ok(overlap)
+    }
 }
 
 impl Drop for Lease {
@@ -29,7 +79,7 @@ impl Drop for Lease {
             && let Ok(gate) = File::open(dir)
             && gate.try_lock().is_ok()
         {
-            let _ = fs::remove_file(&self.path);
+            let _ = clear(&self.path);
         }
         let _ = self.file.unlock();
     }
@@ -84,7 +134,7 @@ fn active(dir: &Path, cleanup: bool) -> Result<Jobs> {
         }
         let file = File::open(entry.path())?;
         match file.try_lock() {
-            Ok(()) if cleanup => fs::remove_file(entry.path())?, // exited before spawn or stale
+            Ok(()) if cleanup => clear(&entry.path())?, // exited before spawn or stale
             Ok(()) => (),
             Err(TryLockError::WouldBlock) => {
                 let data = serde_json::from_reader(file.take(16384))?;
@@ -96,18 +146,50 @@ fn active(dir: &Path, cleanup: bool) -> Result<Jobs> {
     Ok(jobs)
 }
 
-fn register(dir: &Path, claims: Claims, cmd: &mut Command) -> Result<Lease> {
+fn token() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| "cannot generate guard token")?;
-    let token = format!("{:032x}", u128::from_le_bytes(bytes));
+    Ok(format!("{:032x}", u128::from_le_bytes(bytes)))
+}
+fn register(
+    dir: &Path,
+    claims: Claims,
+    ad: &resources::Admission,
+    cmd: &mut Command,
+    mut receipt: Option<warm::Receipt>,
+) -> Result<Lease> {
+    let token = token()?;
     let path = dir.join(&token);
     let mut file = File::create_new(&path)?;
     file.lock()?;
     file.write_all(&serde_json::to_vec(&claims)?)?;
+    let lease = Lease {
+        file,
+        path,
+        receipt: None,
+    };
+    if ad.request != Default::default() {
+        resources::save(&sidecar(dir, &token), &json!(ad.request))?;
+    }
+    for (id, other) in &ad.disk {
+        if other.iter().any(|a| claims.iter().any(|b| a.0 == b.0)) {
+            for path in [dir.join(id), lease.path.clone()] {
+                let p = path.with_extension("overlap");
+                if let Err(e) = File::create_new(p)
+                    && e.kind() != io::ErrorKind::AlreadyExists
+                {
+                    return Err(e.into());
+                }
+            }
+        }
+    }
+    if let Some(r) = &mut receipt {
+        r.begin()?;
+    }
     cmd.env(PARENT, token);
     // Keep the lock alive if the wrapper is killed during this command. Clear
     // CLOEXEC only in the forked child. fcntl is async-signal-safe.
-    let fd = file.as_raw_fd();
+    let fd = lease.file.as_raw_fd();
     unsafe {
         cmd.pre_exec(move || {
             if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
@@ -116,7 +198,9 @@ fn register(dir: &Path, claims: Claims, cmd: &mut Command) -> Result<Lease> {
             Ok(())
         });
     }
-    Ok(Lease { file, path })
+    let mut lease = lease;
+    lease.receipt = receipt;
+    Ok(lease)
 }
 
 struct Decision {
@@ -124,11 +208,13 @@ struct Decision {
     nested: bool,
     blocked: Option<String>,
     details: Vec<Value>,
+    resources: Value,
 }
 
 // Preview and execution share the same calculation under the registration
 // lock. Never attribute a change in free space to a particular running job.
-fn decide(volumes: &[Volume], jobs: &Jobs, explain: bool) -> Result<Decision> {
+fn decide(volumes: &[Volume], ad: &resources::Admission, explain: bool) -> Result<Decision> {
+    let jobs = &ad.disk;
     let parent = env::var(PARENT).ok();
     let outer = jobs.iter().find(|(name, _)| Some(name) == parent.as_ref());
     let mut result = Decision {
@@ -136,6 +222,7 @@ fn decide(volumes: &[Volume], jobs: &Jobs, explain: bool) -> Result<Decision> {
         nested: outer.is_some(),
         blocked: None,
         details: Vec::new(),
+        resources: Value::Null,
     };
     for volume in volumes {
         let id = volume
@@ -150,12 +237,18 @@ fn decide(volumes: &[Volume], jobs: &Jobs, explain: bool) -> Result<Decision> {
             return Err(format!("unknown capacity for {:?}", volume.path).into());
         }
         let free = stats.available_space();
-        if let Some((_, claims)) = outer
-            && !claims
+        let mut sibling_blocked = false;
+        if let Some((_, claims)) = outer {
+            let Some(&(_, allowance, _)) = claims
                 .iter()
-                .any(|&(d, p, f)| id == d && peak <= p && volume.floor <= f)
-        {
-            return Err("nested guard exceeds outer reservation. Declare all paths and budgets on the outer command".into());
+                .find(|&&(d, p, f)| id == d && peak <= p && volume.floor <= f)
+            else {
+                return Err("nested guard exceeds outer reservation. Declare all paths and budgets on the outer command".into());
+            };
+            if ad.siblings.get(&id).copied().unwrap_or(0) > allowance - peak {
+                sibling_blocked = true;
+                result.blocked = Some("nested disk budget in use".into());
+            }
         }
         result.claims.push((id, peak, volume.floor));
         // A covered child may consume the allowance its caller already holds.
@@ -169,7 +262,7 @@ fn decide(volumes: &[Volume], jobs: &Jobs, explain: bool) -> Result<Decision> {
                 "available_bytes":free,"peak_bytes":peak,"additional_peak_bytes":additional,
                 "active_peak_bytes":b.other,"active_reservations":b.count,
                 "min_free_bytes":b.floor,"required_bytes":needed,
-                "shortfall_bytes":deficit,"can_start":deficit==0
+                "shortfall_bytes":deficit,"can_start":deficit==0 && !sibling_blocked
             }));
         }
         if deficit > 0 && result.blocked.is_none() {
@@ -187,13 +280,25 @@ fn decide(volumes: &[Volume], jobs: &Jobs, explain: bool) -> Result<Decision> {
     Ok(result)
 }
 
-fn inspect(base: &Path, volumes: &[Volume]) -> Result<Decision> {
+fn inspect(base: &Path, volumes: &mut [Volume], opts: &Options) -> Result<Decision> {
     let dir = base.join("reservations");
+    let mut evaluate = |jobs: &Jobs| -> Result<Decision> {
+        let mut ad = resources::evaluate(&dir, jobs, opts, None, false)?;
+        warm::Receipt::select(&dir, opts, volumes, &mut ad.details)?;
+        let mut result = decide(volumes, &ad, true)?;
+        if let Some(why) = ad.blocked {
+            result.blocked = Some(why.into());
+        } else if result.blocked.is_some() {
+            ad.details["blocked_by"] = json!("disk");
+        }
+        result.resources = ad.details;
+        Ok(result)
+    };
     for path in [base, dir.as_path()] {
         match path.symlink_metadata() {
             Ok(meta) if meta.is_dir() => (),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return decide(volumes, &Vec::new(), true);
+                return evaluate(&Vec::new());
             }
             _ => return Err("invalid reservation directory".into()),
         }
@@ -202,16 +307,17 @@ fn inspect(base: &Path, volumes: &[Volume]) -> Result<Decision> {
     let gate = File::open(&dir)?;
     gate.try_lock()
         .map_err(|_| "guard registration unavailable")?;
-    decide(volumes, &active(&dir, false)?, true)
+    evaluate(&active(&dir, false)?)
 }
 
 pub(super) fn preview(
     base: &Path,
-    volumes: &[Volume],
+    volumes: &mut [Volume],
+    opts: &Options,
     json: bool,
     discovery: Option<Value>,
 ) -> Result<i32> {
-    let d = match inspect(base, volumes) {
+    let d = match inspect(base, volumes, opts) {
         Ok(d) => d,
         Err(err) if json => {
             println!(
@@ -226,7 +332,7 @@ pub(super) fn preview(
         println!(
             "{}",
             json!({"mode":"preview","complete":true,"can_start":d.blocked.is_none(),
-            "nested":d.nested,"reason":d.blocked,"volumes":d.details,"discovery":discovery})
+            "resources":d.resources,"nested":d.nested,"reason":d.blocked,"volumes":d.details,"discovery":discovery})
         );
     } else {
         println!(
@@ -248,12 +354,7 @@ pub(super) fn preview(
     Ok(0)
 }
 
-pub(super) fn acquire(
-    base: &Path,
-    volumes: &[Volume],
-    wait: Duration,
-    cmd: &mut Command,
-) -> Result<Option<Lease>> {
+fn setup(base: &Path) -> Result<()> {
     let dir = base.join("reservations");
     fs::create_dir_all(base)?;
     if !real_dir(base) {
@@ -263,17 +364,63 @@ pub(super) fn acquire(
     if !real_dir(&dir) {
         return Err("invalid reservations directory".into());
     }
+    Ok(())
+}
+
+pub(super) fn acquire(
+    base: &Path,
+    volumes: &mut [Volume],
+    wait: Duration,
+    cmd: &mut Command,
+    opts: &Options,
+    info: &mut Value,
+) -> Result<Option<Lease>> {
+    setup(base)?;
+    let dir = base.join("reservations");
+    let mut ticket = None;
+    let mut last_reason = Value::Null;
     let start = Instant::now();
     loop {
         let gate = File::open(&dir)?;
         let blocked = match gate.try_lock() {
             Ok(()) => {
-                let decision = decide(volumes, &active(&dir, true)?, false)?;
-                match decision.blocked {
-                    Some(message) => message,
-                    None if decision.nested => return Ok(None),
-                    None => return Ok(Some(register(&dir, decision.claims, cmd)?)),
+                let jobs = active(&dir, true)?;
+                let ad = resources::evaluate(&dir, &jobs, opts, ticket.as_ref(), true)?;
+                *info = ad.details.clone();
+                let mut receipt = warm::Receipt::select(&dir, opts, volumes, info)?;
+                let mut decision = decide(volumes, &ad, false)?;
+                if ad.blocked.is_none() && decision.blocked.is_none() && receipt.is_some() {
+                    // Last evidence check under the same gate that publishes
+                    // the lease. A changed marker must pay the cold budget.
+                    receipt = warm::Receipt::select(&dir, opts, volumes, info)?;
+                    decision = decide(volumes, &ad, false)?;
                 }
+                if ad.blocked.is_none() && decision.blocked.is_none() {
+                    if let Some(q) = ticket.take() {
+                        q.retire(&dir)?;
+                    }
+                    info["waited_for"] = last_reason;
+                    return Ok(Some(register(&dir, decision.claims, &ad, cmd, receipt)?));
+                }
+                let reason = ad.blocked.unwrap_or("disk");
+                last_reason = json!(reason);
+                info["blocked_by"] = last_reason.clone();
+                if matches!(reason, "nested_budget" | "over_limit") {
+                    return Err(reason.into());
+                }
+                // A disk-ineligible waiter must not reserve a FIFO position
+                // for jobs, memory or keys, even if it queued before a
+                // change in free space or invalidation of a warm receipt.
+                if decision.blocked.is_some() {
+                    if let Some(q) = ticket.take() {
+                        q.retire(&dir)?;
+                    }
+                } else if !wait.is_zero() && ticket.is_none() && ad.blocked.is_some() {
+                    ticket = Some(Ticket::enqueue(&dir, ad.next, &ad.request)?);
+                }
+                decision
+                    .blocked
+                    .unwrap_or_else(|| format!("waiting for {reason}"))
             }
             Err(TryLockError::WouldBlock) => {
                 // A simultaneous registration says nothing about available

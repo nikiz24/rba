@@ -520,12 +520,19 @@ impl Report {
         if json {
             self.entries.push(json!({
                 "owner":owner,"clippy":clippy,"wrapped":wrapped,"trim_paths":paths,"path":item.path.to_string_lossy(),"action":label,
+                "last_used_unix":item.stamp.duration_since(SystemTime::UNIX_EPOCH).ok().map(|d|d.as_secs()),
                 "age_days":age, "bytes":item.bytes, "incremental_bytes":item.incremental,
                 "selected_bytes":selected,"state":match item.state {
                     State::Interrupted=>"interrupted",State::Expired=>"expired",
                     State::Cold=>"cold",State::Recent=>"recent",
                 }
             }));
+            #[cfg(unix)]
+            if let Some(id) = super::pool::toolchain::token(&item.dir.join("toolchain-v1"))
+                && let Some(entry) = self.entries.last_mut()
+            {
+                entry["partition"] = json!(id);
+            }
         } else {
             let (bytes, detail, amount) = if matches!(label, "would-trim" | "trimmed") {
                 (selected, "of total", item.bytes)
@@ -551,12 +558,14 @@ impl Report {
     }
 }
 
-// Only exact names produced by the rename step in a verified owner slot.
+// Only exact staging names inside a verified, lease-protected owner slot.
 fn interrupted(name: &str) -> bool {
-    name.strip_prefix(".collect-").is_some_and(|pid| {
-        pid.parse::<u32>()
-            .is_ok_and(|n| n > 0 && n.to_string() == pid)
-    })
+    name.strip_prefix(".collect-")
+        .or_else(|| name.strip_prefix(".snapshot-"))
+        .is_some_and(|pid| {
+            pid.parse::<u32>()
+                .is_ok_and(|n| n > 0 && n.to_string() == pid)
+        })
 }
 
 fn inventory(base: &Path, ttl: u64, now: SystemTime, report: &mut Report) -> Result<Vec<Entry>> {

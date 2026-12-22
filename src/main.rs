@@ -41,6 +41,8 @@ const HELP: &str = "Rust Build Assistant — Cargo proxy for coding agents
   rba storage --strict --max-mib N [--min-free-mib N]
                                       enforce after builds, including recent caches
   rba storage --reset                 reset storage limits, keep alerts and caches
+  rba limits [--jobs N] [--memory-mib N] | --reset  set guard budgets (Unix)
+  rba pool trust DIR ... | check --manifest-path FILE [--diagnose]  trusted offline checks (Unix)
   rba share [--root DIR | --off]      choose one trusted parent for new shared builds
   rba reuse [DIR ...] [--observed] [--nested] [--find NAME] [--json]  review reuse candidates
   rba consumers [DIR] [--json]        list known projects using a local library
@@ -106,6 +108,10 @@ fn run() -> Result<i32> {
         ["doctor", args @ ..] => cache::doctor(args)?,
         ["status", args @ ..] => cache::report(false, args)?,
         ["storage", args @ ..] => cache::configure(&cache::root()?, args)?,
+        #[cfg(unix)]
+        ["limits", rest @ ..] => cache::reservation::configure(rest)?,
+        #[cfg(unix)]
+        ["pool", rest @ ..] => return cache::pool::run(rest),
         ["share", rest @ ..] => share::configure(&cache::root()?, rest)?,
         ["reuse", rest @ ..] => reuse::run(rest)?,
         ["consumers", rest @ ..] => share::consumers(&cache::root()?, rest)?,

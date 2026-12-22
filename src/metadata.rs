@@ -20,6 +20,10 @@ enum Fields {
     LocalPath,
     Members,
     Graph,
+    #[cfg(unix)]
+    Checks,
+    #[cfg(unix)]
+    CheckPackage,
     Package,
     Resolve,
     Node,
@@ -31,6 +35,15 @@ impl Fields {
     fn field(self, name: &str) -> Option<Self> {
         use Fields::*;
         Some(match (self, name) {
+            #[cfg(unix)]
+            (
+                Checks,
+                "workspace_root" | "target_directory" | "build_directory" | "workspace_members",
+            ) => Leaf,
+            #[cfg(unix)]
+            (Checks, "packages") => CheckPackage,
+            #[cfg(unix)]
+            (CheckPackage, "id" | "name" | "manifest_path" | "source") => Leaf,
             (
                 Layout | Sharing | Members | Graph,
                 "workspace_root" | "target_directory" | "build_directory",
@@ -147,6 +160,33 @@ fn read(fields: Fields, mode: &str, manifest: Option<&std::path::Path>) -> Resul
     if let Some(path) = manifest {
         cmd.arg("--manifest-path").arg(path);
     }
+    parse(cmd, fields)
+}
+
+#[cfg(unix)]
+pub fn locked_graph(
+    manifest: &std::path::Path,
+    features: &[&str],
+    target: Option<&std::path::Path>,
+) -> Result<Value> {
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "metadata",
+        "--offline",
+        "--locked",
+        "--format-version",
+        "1",
+        "--manifest-path",
+    ])
+    .arg(manifest)
+    .args(features);
+    if let Some(target) = target {
+        cmd.env("CARGO_TARGET_DIR", target);
+    }
+    parse(cmd, Fields::Checks)
+}
+
+fn parse(mut cmd: Command, fields: Fields) -> Result<Value> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stderr(Stdio::null())

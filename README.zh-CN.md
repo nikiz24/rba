@@ -133,6 +133,8 @@ AI 读取结果时，建议给 `observe` 或 `guard` 加上 `--events-file`。�
 
 </details>
 
+[Unix 资源调度与受信检查](docs/guard-and-pool.zh-CN.md)介绍并发和内存预算、冷暖磁盘预估、分阶段计时及显式离线检查。
+
 ## 共享演示
 
 在 RBA 仓库根目录运行[离线对照脚本](examples/check-sharing.sh)。脚本创建临时项目，分别跑两个应用自己的测试，读取 Cargo 的 `fresh` 标记确认依赖是否复用。你原来的设置保持不变。

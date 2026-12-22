@@ -57,13 +57,18 @@ impl Events {
         })
     }
 
-    pub(super) fn check_start(&self, summary: impl FnOnce() -> Value) -> Result<()> {
+    pub(super) fn check_start(&self, pending: impl FnOnce() -> Vec<Value>) -> Result<()> {
         match self {
             Self::Failed { dedicated: true } => {
                 Err("cannot write events file before starting command".into())
             }
             Self::Dedicated { written, limit, .. }
-                if *limit != u64::MAX && summary().to_string().len() as u64 >= limit - written =>
+                if *limit != u64::MAX
+                    && pending()
+                        .iter()
+                        .map(|v| v.to_string().len() as u64 + 1)
+                        .sum::<u64>()
+                        > limit - written =>
             {
                 Err("events file cannot fit the summary after initial sampling".into())
             }

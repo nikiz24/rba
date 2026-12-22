@@ -18,6 +18,10 @@ Options: --apps (detect existing local outputs), --path DIR (repeatable),
          --interval-ms 100..60000 (default 1000),
          --min-free-mib N, --json (events on stderr, child stdout untouched).
          --events-file FILE writes only RBA JSON lines to a new file.
+         --lifecycle [--trace-id ID] adds private stage events to --events-file.
+Guard: --jobs N, --memory-mib N, --exclusive KEY, --export-jobs
+       --task KEY --cache-marker FILE --fingerprint ID --warm-peak-mib N
+       [--margin-mib N] for an advisory volume history.
 Guard reserves a peak per filesystem. --temp-peak-mib sets the peak for a
 separate temporary disk. A shared disk uses the larger of the two peaks.
 Dry run prints an advisory snapshot on stdout without reserving or running.
@@ -25,6 +29,47 @@ Observe only samples. Neither wrapper runs GC or rewrites the child command.";
 
 mod events;
 use events::Events;
+
+#[derive(Default)]
+pub(super) struct Options {
+    pub(super) jobs: Option<u64>,
+    pub(super) memory: Option<u64>,
+    pub(super) exclusive: Option<String>,
+    pub(super) task: Option<String>,
+    pub(super) marker: Option<PathBuf>,
+    pub(super) fingerprint: Option<String>,
+    pub(super) warm: Option<u64>,
+    pub(super) cold: Option<u64>,
+    pub(super) temp: Option<u64>,
+    pub(super) margin: u64,
+    lifecycle: bool,
+    trace: Option<String>,
+    export_jobs: bool,
+}
+impl Options {
+    fn stage_record(&self, stage: &str, elapsed_ms: u128, resources: &Value) -> Value {
+        json!({"event":format!("rba.{stage}"),"trace_id":self.trace,
+             "clock":"monotonic","elapsed_ms":elapsed_ms,"resources":resources})
+    }
+    fn stage(&self, events: &mut Events, stage: &str, start: Instant, resources: &Value) {
+        if self.lifecycle {
+            events.emit(self.stage_record(stage, start.elapsed().as_millis(), resources));
+        }
+    }
+}
+
+fn opaque(s: Option<&OsString>) -> Result<String> {
+    let s = s.and_then(|a| a.to_str()).ok_or(HELP)?;
+    if s.is_empty()
+        || s.len() > 128
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+    {
+        return Err("expected a short opaque identifier".into());
+    }
+    Ok(s.to_owned())
+}
 
 #[derive(Default)]
 struct Samples {
@@ -99,7 +144,11 @@ fn volumes(base: &Path, extra: &[PathBuf], floor: u64, reserve: u64) -> Result<V
 }
 
 impl Volume {
-    fn sample(&mut self, events: &mut Events) {
+    #[cfg(unix)]
+    pub(super) fn drop_bytes(&self) -> Option<u64> {
+        self.samples.drop_bytes()
+    }
+    fn sample(&mut self, events: &mut Events, opts: &Options) {
         let (free, threshold) = match space::stats(&self.path) {
             Ok(s) if s.total_space() > 0 => (
                 Some(s.available_space()),
@@ -122,7 +171,7 @@ impl Volume {
             let state = if self.samples.low { "low" } else { "recovered" };
             if !matches!(events, Events::Human) {
                 events.emit(
-                    json!({"event":"rba.disk_pressure","state":state,"path":self.path.to_string_lossy(),
+                    json!({"event":"rba.disk_pressure","state":state,"trace_id":opts.trace,"path":(!opts.lifecycle).then(||self.path.to_string_lossy()),
                     "available_bytes":free,"threshold_bytes":threshold})
                 );
             } else {
@@ -130,10 +179,11 @@ impl Volume {
             }
         }
     }
-    fn summary(&self) -> Value {
+    fn summary(&self, private: bool) -> Value {
         let s = &self.samples;
-        json!({"path":self.path.to_string_lossy(),"roles":self.roles,"samples":s.count,
-            "missing_samples":s.missing,"complete":s.missing==0,"error":self.error,
+        json!({"path":(!private).then(||self.path.to_string_lossy()),"roles":self.roles,"samples":s.count,
+            "missing_samples":s.missing,"complete":s.missing==0,"error":self.error.as_ref().map(|e|if private{"unavailable"}else{e.as_str()}),
+            "drop_minus_peak_bytes":s.drop_bytes().zip(self.peak).map(|(a,b)|i128::from(a)-i128::from(b)),
             "start_bytes":s.start,"min_bytes":s.minimum,"end_bytes":s.end,
             "max_drop_bytes":s.drop_bytes(),"min_free_bytes":self.floor,"peak_bytes":self.peak})
     }
@@ -144,6 +194,9 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
         println!("{HELP}");
         return Ok(0);
     }
+    let begin = Instant::now();
+    let mut opts = Options::default();
+    let mut margin = None;
     let sep = args.iter().position(|s| s == "--").unwrap_or(args.len());
     let mut paths = Vec::new();
     let mut apps = false;
@@ -166,6 +219,29 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
                     args.next().filter(|s| !s.is_empty()).ok_or(HELP)?,
                 ));
             }
+            Some("--lifecycle") if !opts.lifecycle => opts.lifecycle = true,
+            Some("--trace-id") if opts.trace.is_none() => opts.trace = Some(opaque(args.next())?),
+            Some("--jobs") if guard && opts.jobs.is_none() => opts.jobs = Some(number()?),
+            Some("--memory-mib") if guard && opts.memory.is_none() => opts.memory = Some(number()?),
+            Some("--exclusive") if guard && opts.exclusive.is_none() => {
+                opts.exclusive = Some(opaque(args.next())?)
+            }
+            Some("--export-jobs") if guard && !opts.export_jobs => opts.export_jobs = true,
+            Some("--task") if guard && opts.task.is_none() => {
+                opts.task = Some(opaque(args.next())?)
+            }
+            Some("--fingerprint") if guard && opts.fingerprint.is_none() => {
+                opts.fingerprint = Some(opaque(args.next())?)
+            }
+            Some("--cache-marker") if guard && opts.marker.is_none() => {
+                opts.marker = Some(PathBuf::from(
+                    args.next().filter(|s| !s.is_empty()).ok_or(HELP)?,
+                ))
+            }
+            Some("--warm-peak-mib") if guard && opts.warm.is_none() => {
+                opts.warm = Some(mib(number()?)?)
+            }
+            Some("--margin-mib") if guard && margin.is_none() => margin = Some(mib(number()?)?),
             Some("--apps") if !apps => apps = true,
             Some("--dry-run") if guard && !dry_run => dry_run = true,
             Some("--temp-peak-mib") if guard && temp_peak.is_none() => {
@@ -177,6 +253,27 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
             Some("--wait-secs") if guard && wait.is_none() => wait = Some(number()?),
             _ => return Err(HELP.into()),
         }
+    }
+    opts.cold = peak;
+    opts.temp = temp_peak;
+    opts.margin = margin.unwrap_or_default();
+    let warm = [
+        opts.task.is_some(),
+        opts.marker.is_some(),
+        opts.fingerprint.is_some(),
+        opts.warm.is_some(),
+    ];
+    if warm.iter().any(|b| *b != warm[0])
+        || opts.jobs == Some(0)
+        || opts.memory == Some(0)
+        || opts.warm == Some(0)
+        || opts.warm > peak
+        || (margin.is_some() && !warm[0])
+        || (opts.export_jobs && opts.jobs.is_none())
+        || (opts.trace.is_some() && !opts.lifecycle)
+        || (opts.lifecycle && event_path.is_none())
+    {
+        return Err(HELP.into());
     }
     let interval = interval.unwrap_or(1000);
     if !(100..=60000).contains(&interval)
@@ -203,7 +300,7 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
                         json!({"mode":"preview","complete":false,"can_start":null,"reason":reason,"discovery":scan.summary(),"volumes":[]})
                     );
                 } else {
-                    let refused = json!({"event":"rba.guard_refused","started":false,"exit_code":2,"reason":reason,"discovery":scan.summary()});
+                    let refused = json!({"event":"rba.guard_refused","clock":"monotonic","started":false,"exit_code":2,"reason":reason,"discovery":(!opts.lifecycle).then(||scan.summary()),"child_ms":null,"trace_id":opts.trace});
                     let mut events = Events::open(event_path, json, || refused.clone())?;
                     events.emit(refused);
                 }
@@ -238,7 +335,8 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
     if dry_run {
         return super::reservation::preview(
             &base,
-            &volumes,
+            &mut volumes,
+            &opts,
             json,
             discovery.as_ref().map(|s| s.summary()),
         );
@@ -246,28 +344,54 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
     let summary = |volumes: &[Volume], code: i32, waited: Duration| {
         json!({"event":"rba.disk_summary","exit_code":code,"peak_bytes":peak,
             "wait_ms":waited.as_millis(),"complete":volumes.iter().all(|v|v.samples.missing==0) && discovery.as_ref().is_none_or(|d|d.complete()),
-            "discovery":discovery.as_ref().map(|d|d.summary()),
-            "volumes":volumes.iter().map(Volume::summary).collect::<Vec<_>>() })
+            "discovery":discovery.as_ref().filter(|_|!opts.lifecycle).map(|d|d.summary()),
+            "volumes":volumes.iter().map(|v|v.summary(opts.lifecycle)).collect::<Vec<_>>() })
     };
     let mut events = Events::open(event_path, json, || summary(&volumes, 0, Duration::ZERO))?;
     let (program, argv) = command.and_then(|c| c.split_first()).ok_or(HELP)?;
     let mut cmd = Command::new(program);
     cmd.args(argv);
+    if opts.export_jobs
+        && !["CARGO_BUILD_JOBS", "CARGO_MAKEFLAGS", "MAKEFLAGS"]
+            .iter()
+            .any(|k| env::var_os(k).is_some())
+        && !argv
+            .iter()
+            .filter_map(|s| s.to_str())
+            .any(|s| s.starts_with("-j") || s.starts_with("--jobs"))
+    {
+        cmd.env("CARGO_BUILD_JOBS", opts.jobs.unwrap().to_string());
+    }
+    let resources = json!({"requested_jobs":opts.jobs,"requested_memory_mib":opts.memory});
+    opts.stage(&mut events, "received", begin, &resources);
     let start = Instant::now();
+    let preflight = start.duration_since(begin).as_millis();
     #[cfg(unix)]
-    let _lease = if let Some(peak) = peak {
+    let mut resources = resources;
+    #[cfg(unix)]
+    let mut lease = if peak.is_some() {
         match super::reservation::acquire(
             &base,
-            &volumes,
+            &mut volumes,
             Duration::from_secs(wait.unwrap_or(0)),
             &mut cmd,
+            &opts,
+            &mut resources,
         ) {
             Ok(lease) => lease,
             Err(error) if json => {
-                events.emit(
-                    json!({"event":"rba.guard_refused","started":false,"exit_code":2,
-                    "peak_bytes":peak,"wait_ms":start.elapsed().as_millis(),"reason":error.to_string()})
-                );
+                let reason = if opts.lifecycle {
+                    resources["blocked_by"]
+                        .as_str()
+                        .unwrap_or("unavailable")
+                        .to_owned()
+                } else {
+                    error.to_string()
+                };
+                events.emit(json!({"event":"rba.guard_refused","clock":"monotonic","started":false,"exit_code":2,
+                    "peak_bytes":peak,"wait_ms":start.elapsed().as_millis(),"reason":reason,
+                    "resources":resources,"trace_id":opts.trace,"preflight_ms":preflight,"child_ms":null,
+                    "total_ms":begin.elapsed().as_millis()}));
                 return Ok(2);
             }
             Err(error) => return Err(error),
@@ -275,21 +399,112 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
     } else {
         None
     };
-    let waited = start.elapsed();
+    let admitted = Instant::now();
+    let waited = admitted.duration_since(start);
+    opts.stage(&mut events, "admitted", begin, &resources);
     let sample = |volumes: &mut [Volume], events: &mut Events| {
-        for volume in volumes {
-            volume.sample(events);
+        for v in volumes {
+            v.sample(events, &opts);
         }
     };
     sample(&mut volumes, &mut events);
-    events.check_start(|| summary(&volumes, 0, waited))?;
-    let status = wait_for(&mut cmd, Duration::from_millis(interval), &mut || {
-        sample(&mut volumes, &mut events)
+    events.check_start(|| {
+        // Account for the same fields that the terminal record will carry.
+        let mut projected = summary(&volumes, 0, waited);
+        projected["clock"] = json!("monotonic");
+        projected["resources"] = resources.clone();
+        projected["trace_id"] = json!(opts.trace);
+        projected["preflight_ms"] = json!(preflight);
+        // Reserve timing digits for lifecycle records. Pressure events
+        // during execution can still exhaust even a valid file limit.
+        let ms = if opts.lifecycle { u64::MAX } else { 0 };
+        for key in ["launch_ms", "child_ms", "teardown_ms", "total_ms"] {
+            projected[key] = json!(ms);
+        }
+        if guard {
+            projected["volume_overlap"] = json!(false);
+        }
+        let mut pending = vec![projected];
+        if opts.lifecycle {
+            for stage in ["child_started", "child_exited"] {
+                pending.push(opts.stage_record(stage, ms.into(), &resources));
+            }
+        }
+        pending
     })?;
-    sample(&mut volumes, &mut events);
+    // The receipt was invalidated under the reservation lock. If evidence
+    // changed after admission we can no longer rely on the smaller lease.
+    #[cfg(unix)]
+    if lease.as_ref().is_some_and(|l| !l.valid(&opts)) {
+        if json {
+            events.emit(
+                json!({"event":"rba.guard_refused","clock":"monotonic","started":false,"exit_code":2,
+            "reason":"cache_changed_before_launch","resources":resources,"trace_id":opts.trace,
+            "wait_ms":waited.as_millis(),"child_ms":null,"total_ms":begin.elapsed().as_millis()}),
+            );
+            return Ok(2);
+        }
+        return Err("guard refused: cache changed before launch".into());
+    }
+    let mut child_start = None;
+    let status = wait_for(&mut cmd, Duration::from_millis(interval), &mut |started| {
+        if started {
+            child_start = Some(Instant::now());
+            opts.stage(&mut events, "child_started", begin, &resources);
+        } else {
+            sample(&mut volumes, &mut events)
+        }
+    });
+    let ended = Instant::now();
+    let status = match status {
+        Ok(s) => s,
+        Err(e) => {
+            if opts.lifecycle {
+                events.emit(json!({"event":"rba.launch_failed","clock":"monotonic","started":child_start.is_some(),
+                    "exit_code":2,"trace_id":opts.trace,"resources":resources,
+                    "preflight_ms":preflight,"wait_ms":waited.as_millis(),"launch_ms":ended.duration_since(admitted).as_millis(),
+                    "child_ms":null,"total_ms":begin.elapsed().as_millis()}));
+            }
+            return Err(e);
+        }
+    };
+    let child_start = child_start.expect("successful child has a start timestamp");
     let code = crate::exit_code(status);
+    opts.stage(&mut events, "child_exited", begin, &resources);
+    sample(&mut volumes, &mut events);
+    let mut final_event = summary(&volumes, code, waited);
+    #[cfg(unix)]
+    if let Some(lease) = lease.as_mut() {
+        match lease.finish(
+            &opts,
+            &volumes,
+            code == 0 && final_event["complete"] == true,
+        ) {
+            Ok(overlap) => final_event["volume_overlap"] = json!(overlap),
+            Err(_) => final_event["history_error"] = json!(true),
+        }
+    }
+    if resources["cache"]["tier"] == "warm" {
+        final_event["peak_bytes"] = json!(opts.warm);
+    }
     if json {
-        events.emit(summary(&volumes, code, waited));
+        if let Some(obj) = final_event.as_object_mut() {
+            obj.insert("resources".into(), resources);
+            obj.insert("trace_id".into(), json!(opts.trace));
+            obj.insert("clock".into(), json!("monotonic"));
+            obj.insert("preflight_ms".into(), json!(preflight));
+            obj.insert(
+                "launch_ms".into(),
+                json!(child_start.duration_since(admitted).as_millis()),
+            );
+            obj.insert(
+                "child_ms".into(),
+                json!(ended.duration_since(child_start).as_millis()),
+            );
+            obj.insert("teardown_ms".into(), json!(ended.elapsed().as_millis()));
+            obj.insert("total_ms".into(), json!(begin.elapsed().as_millis()));
+        }
+        events.emit(final_event);
     } else {
         for v in volumes {
             let s = &v.samples;
@@ -317,7 +532,7 @@ pub(crate) fn run(guard: bool, args: &[OsString]) -> Result<i32> {
 fn wait_for(
     cmd: &mut Command,
     interval: Duration,
-    sample: &mut impl FnMut(),
+    sample: &mut impl FnMut(bool),
 ) -> Result<ExitStatus> {
     use std::{
         io::{self, Read},
@@ -352,6 +567,7 @@ fn wait_for(
         }
     }
     let mut child = cmd.spawn()?;
+    sample(true);
     let result = wait_loop(&mut child, interval, sample, |child, delay| {
         read.set_read_timeout(Some(delay))?;
         let mut buf = [0; 32];
@@ -384,7 +600,7 @@ fn wait_for(
 fn wait_loop(
     child: &mut Child,
     interval: Duration,
-    sample: &mut impl FnMut(),
+    sample: &mut impl FnMut(bool),
     mut pause: impl FnMut(&Child, Duration) -> std::io::Result<()>,
 ) -> std::io::Result<ExitStatus> {
     let mut next = Instant::now() + interval;
@@ -394,7 +610,7 @@ fn wait_loop(
         }
         let delay = next.saturating_duration_since(Instant::now());
         if delay.is_zero() {
-            sample();
+            sample(false);
             next = Instant::now() + interval;
         } else if let Err(err) = pause(child, delay) {
             eprintln!("rba: sampling stopped ({err})");
@@ -407,17 +623,14 @@ fn wait_loop(
 fn wait_for(
     cmd: &mut Command,
     interval: Duration,
-    sample: &mut impl FnMut(),
+    sample: &mut impl FnMut(bool),
 ) -> Result<ExitStatus> {
-    Ok(wait_loop(
-        &mut cmd.spawn()?,
-        interval,
-        sample,
-        |_, delay| {
-            std::thread::sleep(delay.min(Duration::from_millis(20)));
-            Ok(())
-        },
-    )?)
+    let mut child = cmd.spawn()?;
+    sample(true);
+    Ok(wait_loop(&mut child, interval, sample, |_, delay| {
+        std::thread::sleep(delay.min(Duration::from_millis(20)));
+        Ok(())
+    })?)
 }
 
 #[cfg(test)]

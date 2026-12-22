@@ -78,6 +78,12 @@ fn interrupted_data_is_visible_recoverable_and_lease_protected() {
     let trash = slot.join(".collect-2112");
     fs::rename(slot.join("build"), &trash).unwrap();
     sparse(&trash.join("padding"), 7);
+    let snapshot = slot.join(".snapshot-312");
+    sparse(&snapshot.join("pending"), 2);
+    let manual = slot.join(".snapshot-012/data");
+    sparse(&manual, 1);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(manual.parent().unwrap(), slot.join(".snapshot-432")).unwrap();
     let keep = slot.join(".collect-manual/keep");
     sparse(&keep, 1);
     let unrelated = s.0.join("cache/v1/unrelated/.collect-123/keep");
@@ -87,7 +93,8 @@ fn interrupted_data_is_visible_recoverable_and_lease_protected() {
     let status = report(&mut s.rba(&["status", "--json"]));
     assert_eq!(status["entries"][0]["action"], "interrupted");
     assert_eq!(status["interrupted_bytes"], status["managed_bytes"]);
-    assert!(status["managed_bytes"].as_u64().unwrap() >= 7 * MIB);
+    assert_eq!(status["entries"].as_array().unwrap().len(), 2);
+    assert!(status["managed_bytes"].as_u64().unwrap() >= 9 * MIB);
     let dry = report(&mut s.rba(&["gc", "--json", "--dry-run"]));
     assert_eq!(dry["entries"][0]["action"], "would-recover");
     assert_eq!(dry["remaining_bytes"], 0);
@@ -96,11 +103,12 @@ fn interrupted_data_is_visible_recoverable_and_lease_protected() {
     lock.lock_shared().unwrap();
     let locked = report(&mut s.rba(&["gc", "--apply", "--strict", "--json"]));
     assert_eq!(locked["entries"][0]["action"], "busy");
-    assert!(trash.exists());
+    assert!(trash.exists() && snapshot.exists());
     drop(lock);
     let recovered = report(&mut s.rba(&["gc", "--apply", "--json"]));
     assert_eq!(recovered["entries"][0]["action"], "recovered");
     assert!(!trash.exists());
+    assert!(!snapshot.exists() && manual.is_file());
     assert!(keep.is_file() && unrelated.is_file());
     let after = report(&mut s.rba(&["gc", "--apply", "--json"]));
     assert_eq!(after["entries"], json!([]));
