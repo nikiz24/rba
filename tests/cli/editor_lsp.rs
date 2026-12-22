@@ -114,6 +114,16 @@ fn rust_analyzer_reports_and_clears_type_errors() {
     config["numThreads"] = json!(2);
     let check_cmd = config["check"]["overrideCommand"].clone();
     check(&s, &dir, &check_cmd, 0);
+    // Progress tokens are reused across saves, including cancelled checks.
+    // Observe the actual override's successful exit outside the workspace.
+    // Pass argv literally, preserving both the Cargo JSON stream and failures.
+    let completed = s.0.join("check-succeeded");
+    let mut observed = json!(["sh", "-c", r#""$@" && : > "$0""#, completed]);
+    observed
+        .as_array_mut()
+        .unwrap()
+        .extend_from_slice(check_cmd.as_array().unwrap());
+    config["check"]["overrideCommand"] = observed;
     let broken = VALID.replace("u32", "bool");
     fs::write(&file, &broken).unwrap();
     let mut server = Server::start(&s, &dir);
@@ -139,24 +149,18 @@ fn rust_analyzer_reports_and_clears_type_errors() {
                 .iter()
                 .any(|d| d["source"] == "rustc" && d["code"] == "E0308")
     });
+    assert!(!completed.exists(), "the broken source passed cargo check");
     fs::write(&file, VALID).unwrap();
     server.send(json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":source,"version":2},"contentChanges":[{"text":VALID}]}}));
     server.send(save);
-    // rust-analyzer can clear diagnostics as soon as the first target
-    // succeeds. Shutting down then cancels the remaining --all-targets work.
-    let (mut cleared, mut started, mut finished) = (false, false, false);
+    // Diagnostics can clear after the first target. With workDoneProgress
+    // enabled the server also notifies us when the command has exited.
+    let mut cleared = false;
     server.wait_for(|m| {
-        cleared |= diagnostic(m) && m["params"]["diagnostics"] == json!([]);
-        if m["method"] == "$/progress"
-            && m["params"]["token"]
-                .as_str()
-                .is_some_and(|t| t.contains("/flycheck/"))
-        {
-            let kind = &m["params"]["value"]["kind"];
-            started |= kind == "begin";
-            finished |= started && kind == "end";
+        if diagnostic(m) && matches!(m["params"]["version"].as_i64(), None | Some(2)) {
+            cleared = m["params"]["diagnostics"] == json!([]);
         }
-        cleared && finished
+        cleared && completed.is_file()
     });
     server.send(json!({"id":2,"method":"shutdown","params":null}));
     server.wait_for(|m| m["id"] == 2);

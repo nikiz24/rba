@@ -61,7 +61,13 @@ fn all_fresh(messages: &[Value]) {
         .filter(|m| m["reason"] == "compiler-artifact")
         .collect::<Vec<_>>();
     assert!(!artifacts.is_empty());
-    assert!(artifacts.iter().all(|m| m["fresh"] == true));
+    for artifact in artifacts {
+        assert_eq!(
+            artifact["fresh"], true,
+            "expected a fresh artifact for {} (kind={}, test={})",
+            artifact["target"]["name"], artifact["target"]["kind"], artifact["profile"]["test"]
+        );
+    }
 }
 
 #[test]
