@@ -35,6 +35,8 @@ A previous complete successful run must match the regular, single-link marker, i
 
 `resources.cache` gives the tier, reason and per-volume histories in the same order as `volumes`. For each tier the last 16 complete, nonoverlapping samples give a range and, after two samples, a suggested peak equal to the maximum plus the requested margin. This is advisory only. `drop_minus_peak_bytes` compares observed free-space loss with the reserved peak. `volume_overlap` detects other participating guards, while unrelated writes and unsampled spikes remain possible. No automatic resizing or cleanup occurs in `guard`.
 
+Task records live in `reservations/history/`, separate from active reservations and queue tickets. Previews read either layout without changing it. With no active guard, a registration can move up to 64 recognized legacy records. A task with conflicting records in both locations is refused. Keep all participants on the same version and reuse a stable task name across builds. Put changing inputs in `--fingerprint`.
+
 ## Read timings
 
 Use a fresh events filename per run. `--lifecycle` adds `received`, `admitted`, `child_started` and `child_exited` events with the `rba.` prefix. The final `rba.disk_summary` separates preflight, wait, launch, child, teardown and total monotonic milliseconds. Rounding each component can lose a few milliseconds. Refusal or launch failure leaves `child_ms` null. Check for a terminal record. A write failure does not rerun the child.
@@ -65,7 +67,11 @@ rba pool trust --off
 
 `pool check --adaptive` starts in the shared pool. On macOS a successful cold check can seed that same workspace's private directory with an atomic copy-on-write clone under both writer locks. The workspace wrapper and output identity stay fixed. No hard links, byte-copy fallback or edits to compiler metadata are used. `snapshot=unavailable` means subsequent checks will continue to use the shared pool. The ordinary shared and forced-private routes are unchanged.
 
-A warm request takes the private writer. For a static default-feature root, RBA can reuse its routing decision after verifying the trust group, local package identities, manifests, lockfile, environment and target path. Missing or changed evidence, lock contention, custom feature sets, possible workspace inheritance by external path dependencies and ambiguous manifest patterns require another resolution. Cargo still checks compilation inputs. Summed file sizes can count cloned blocks more than once.
+A published snapshot uses the private writer. With `--adaptive --partition-toolchain`, a shared check can also reuse verified metadata on Linux and other systems without snapshots. Look for `decision=shared_route_cached` and `metadata_cached=true`. Cargo still runs every time. Check its exit code and the `fresh` and `rebuilt` counts to see what actually compiled.
+
+Only static, default-feature workspace roots qualify. RBA verifies the trust group, toolchain partition, package identities, manifests, lockfile, environment and target path. A parent `Cargo.toml`, writer contention, ambiguous inputs or external workspace inheritance trigger fresh Cargo metadata. If a package has joined an untrusted workspace, the check stops before building its siblings.
+
+Forced private checks use separate slots from adaptive snapshots. After upgrading, older ambiguous partition directories are left to normal GC. The first check may rebuild some units. Summed file sizes can count cloned blocks more than once.
 
 Use `--cargo-json` for Cargo's native message stream or `--human` for ordinary compiler output. Both send routing information to stderr. They are mutually exclusive with probe diagnostics. Omit both to collect redacted JSON metrics.
 

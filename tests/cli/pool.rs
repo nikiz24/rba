@@ -563,3 +563,86 @@ fn inherited_external_paths_are_revalidated_even_with_unchanged_lock() {
     refused(&mut partition(&s), "untrusted_path_dependency");
     assert_eq!(fs::read(lock).unwrap(), bytes);
 }
+
+#[test]
+fn pool_route_rechecks_ownership_when_an_ancestor_becomes_a_workspace() {
+    let s = Sandbox::new();
+    let parent = s.0.join("tree");
+    library(&parent.join("one"), "first", "");
+    library(&parent.join("two"), "second", "");
+    let lock = |dir: &Path| {
+        ok(s.cmd("cargo")
+            .current_dir(dir)
+            .args(["generate-lockfile", "--offline"]));
+    };
+    lock(&parent.join("one"));
+    ok(&mut s.rba(&["pool", "trust", "tree/one"]));
+    let mut check = request(&s, "tree/one");
+    check.args(["--adaptive", "--partition-toolchain"]);
+    assert_eq!(row(&mut check)["metadata_cached"], false);
+    assert_eq!(row(&mut check)["metadata_cached"], true);
+    fs::write(
+        parent.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['one','two']\n",
+    )
+    .unwrap();
+    lock(&parent);
+    refused(&mut check, "untrusted_workspace");
+}
+
+#[test]
+fn pool_route_never_treats_a_failed_private_partition_as_a_snapshot() {
+    let s = fixture("");
+    ok(&mut s.rba(&["pool", "trust", "a"]));
+    let file = s.0.join("a/one/src/lib.rs");
+    fs::write(&file, "compile_error!(\"failed private check\");").unwrap();
+    let failure = request(&s, "a")
+        .args(["--private", "--partition-toolchain"])
+        .output()
+        .unwrap();
+    assert_eq!(failure.status.code(), Some(101));
+    fs::write(file, "pub fn corrected() {}").unwrap();
+    let cold = row(&mut partition(&s));
+    assert_eq!(cold["route"], "shared");
+    assert_eq!(cold["decision"], "cold_partition");
+    assert_eq!(cold["metadata_cached"], false);
+}
+
+#[test]
+fn partition_route_cache_always_runs_cargo_and_rechecks_inputs() {
+    let s = fixture("");
+    ok(&mut s.rba(&["pool", "trust", "a"]));
+    let first = row(&mut partition(&s));
+    let again = row(&mut partition(&s));
+    assert_eq!(again["metadata_cached"], true);
+    assert_eq!(again["fresh"], 2);
+    if first["snapshot"] == "unavailable" {
+        assert_eq!(again["route"], "shared");
+        assert_eq!(again["decision"], "shared_route_cached");
+    }
+    let source = s.0.join("a/one/src/lib.rs");
+    fs::write(&source, "compile_error!(\"changed source\");").unwrap();
+    let out = partition(&s).output().unwrap();
+    assert_eq!(out.status.code(), Some(101));
+    let failure: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(failure["metadata_cached"], true);
+    assert_eq!(failure["reason_code"], "cargo_failed");
+    fs::write(source, "pub fn restored() {}").unwrap();
+    let fixed = row(&mut partition(&s));
+    assert_eq!(fixed["rebuilt"], 1);
+    assert_eq!(fixed["fresh"], 1);
+    let manifest = s.0.join("a/one/Cargo.toml");
+    writeln!(
+        File::options().append(true).open(manifest).unwrap(),
+        "# changed input"
+    )
+    .unwrap();
+    assert_eq!(row(&mut partition(&s))["metadata_cached"], false);
+    assert_eq!(row(&mut partition(&s))["metadata_cached"], true);
+    assert_eq!(
+        row(partition(&s).arg("--all-features"))["metadata_cached"],
+        false
+    );
+    fs::write(s.0.join("a/Cargo.lock"), "broken").unwrap();
+    refused(&mut partition(&s), "offline_metadata");
+}

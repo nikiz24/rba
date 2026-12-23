@@ -22,8 +22,65 @@ fn evidence(opts: &Options) -> Option<Value> {
     ]))
 }
 
-fn path(dir: &Path, task: &str) -> PathBuf {
-    dir.join(format!("task-{}.json", crate::layout::key(task)))
+fn filename(task: &str) -> String {
+    format!("task-{}.json", crate::layout::key(task))
+}
+
+pub(super) fn legacy_name(name: &str) -> bool {
+    name.strip_prefix("task-")
+        .and_then(|s| s.strip_suffix(".json"))
+        .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn present(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+// Keep the two admission scans proportional to live leases and waiters.
+// Only move recognized records. Unrelated guards must remain usable even
+// if a particular old receipt is invalid or its destination already exists.
+pub(super) fn migrate(dir: &Path, paths: Vec<PathBuf>) {
+    let history = dir.join("history");
+    for old in paths {
+        let Ok(Some(state)) = resources::read::<Value>(&old) else {
+            continue;
+        };
+        let Some(task) = state["key"].as_str() else {
+            continue;
+        };
+        let name = filename(task);
+        if !old.ends_with(&name) {
+            continue;
+        }
+        if !real_dir(&history) && fs::create_dir(&history).is_err() {
+            return;
+        }
+        let dest = history.join(name);
+        if matches!(present(&dest), Ok(false)) {
+            let _ = fs::rename(old, dest);
+        }
+    }
+}
+
+fn path(dir: &Path, task: &str) -> Result<PathBuf> {
+    let history = dir.join("history");
+    if present(&history)? && !real_dir(&history) {
+        return Err("invalid task history directory".into());
+    }
+    let name = filename(task);
+    let old = dir.join(&name);
+    let new = history.join(name);
+    if present(&old)? {
+        if present(&new)? {
+            return Err("conflicting task histories".into());
+        }
+        return Ok(old);
+    }
+    Ok(new)
 }
 
 pub(super) struct Receipt {
@@ -43,7 +100,7 @@ impl Receipt {
         let Some(task) = &opts.task else {
             return Ok(None);
         };
-        let path = path(dir, task);
+        let path = path(dir, task)?;
         let state: Value =
             resources::read(&path)?.unwrap_or_else(|| json!({"key":task,"samples":{}}));
         if state["key"] != *task {
@@ -118,6 +175,10 @@ impl Receipt {
     }
 
     pub(super) fn begin(&mut self) -> Result<()> {
+        let parent = self.path.parent().unwrap();
+        if !real_dir(parent) {
+            fs::create_dir(parent)?;
+        }
         self.state["receipt"] = Value::Null;
         resources::save(&self.path, &self.state)
     }
@@ -132,6 +193,9 @@ impl Receipt {
             .any(|v| v.device.is_none() || space::device(&v.path) != v.device)
         {
             return Err("volume changed".into());
+        }
+        if !real_dir(self.path.parent().unwrap()) {
+            return Err("invalid task history directory".into());
         }
         if let Some(marker) = evidence(opts) {
             self.state["receipt"] =

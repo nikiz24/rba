@@ -432,20 +432,18 @@ fn jobserver_flags_and_user_arguments_take_precedence() {
     }
 }
 
+fn saved_task(s: &Sandbox) -> PathBuf {
+    let mut files = fs::read_dir(s.0.join("cache/v1/reservations/history")).unwrap();
+    let path = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    path
+}
+
 #[test]
 fn malformed_history_is_refused_before_the_child_starts() {
     let s = Sandbox::new();
     ok(task(&s, "2", "a").args(["--", "touch", "marker"]));
-    let path = fs::read_dir(s.0.join("cache/v1/reservations"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| {
-            p.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("task-")
-        })
-        .unwrap();
+    let path = saved_task(&s);
     let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     for samples in [
         serde_json::json!([]),
@@ -462,4 +460,115 @@ fn malformed_history_is_refused_before_the_child_starts() {
         assert!(text(&out.stderr).contains("invalid usage history"));
         assert!(!s.0.join("wrong").exists());
     }
+}
+
+#[test]
+fn old_task_history_is_read_only_in_preview_and_migrates_when_idle() {
+    let s = Sandbox::new();
+    ok(task(&s, "2", "a").args(["--", "touch", "marker"]));
+    let dir = s.0.join("cache/v1/reservations");
+    let current = saved_task(&s);
+    let saved = fs::read(&current).unwrap();
+    let old = dir.join(current.file_name().unwrap());
+    let mut live = hold(&s, &[]);
+    fs::rename(&current, &old).unwrap();
+    fs::remove_dir(dir.join("history")).unwrap();
+
+    let info = preview(task(&s, "2", "a"));
+    assert_eq!(info["resources"]["cache"]["tier"], "warm");
+    ok(guard(&s, &["--", "true"]).env("TMPDIR", &s.0));
+    assert_eq!(fs::read(&old).unwrap(), saved);
+    assert!(!dir.join("history").exists());
+    assert!(live.wait().unwrap().success());
+
+    assert_eq!(
+        preview(task(&s, "2", "a"))["resources"]["cache"]["tier"],
+        "warm"
+    );
+    assert!(!dir.join("history").exists());
+    ok(&mut guard(&s, &["--", "true"]));
+    assert!(!old.exists());
+    assert_eq!(fs::read(&current).unwrap(), saved);
+    ok(task(&s, "2", "a").args(["--", "true"]));
+    let info = preview(task(&s, "2", "a"));
+    let history = &info["resources"]["cache"]["volume_history"][0];
+    assert_eq!(history["cold"]["count"], 1);
+    assert_eq!(history["warm"]["count"], 1);
+}
+
+#[test]
+fn migration_is_bounded_and_skips_unrecognized_files() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let s = Sandbox::new();
+    let dir = s.0.join("cache/v1/reservations");
+    fs::create_dir_all(&dir).unwrap();
+    let unrelated = dir.join("task-not-a-key.json");
+    fs::write(&unrelated, "keep").unwrap();
+    for i in 0..70 {
+        let name = format!("task-{i}");
+        let mut hasher = DefaultHasher::new();
+        name.hash(&mut hasher);
+        let file = dir.join(format!("task-{:016x}.json", hasher.finish()));
+        fs::write(file, json!({"key": name, "samples": {}}).to_string()).unwrap();
+    }
+    let migrated = || fs::read_dir(dir.join("history")).unwrap().count();
+    ok(&mut guard(&s, &["--", "true"]));
+    assert_eq!(migrated(), 64);
+    ok(&mut guard(&s, &["--", "true"]));
+    assert_eq!(migrated(), 70);
+    assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
+}
+
+#[test]
+fn conflicting_or_symlinked_history_never_grants_a_warm_budget() {
+    let s = Sandbox::new();
+    ok(task(&s, "2", "a").args(["--", "touch", "marker"]));
+    let dir = s.0.join("cache/v1/reservations");
+    let file = saved_task(&s);
+    let old = dir.join(file.file_name().unwrap());
+    fs::copy(&file, &old).unwrap();
+    let refused = || {
+        let out = task(&s, "2", "a")
+            .args(["--", "touch", "started"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!s.0.join("started").exists());
+    };
+    refused();
+    let other = s.0.join("other");
+    fs::rename(dir.join("history"), &other).unwrap();
+    let outside = other.join(file.file_name().unwrap());
+    let saved = fs::read(&outside).unwrap();
+    std::os::unix::fs::symlink(&other, dir.join("history")).unwrap();
+    refused();
+    assert_eq!(fs::read(&outside).unwrap(), saved);
+    assert_eq!(fs::read(&old).unwrap(), saved);
+    ok(&mut guard(&s, &["--", "true"]));
+}
+
+#[test]
+fn replacing_history_during_a_task_does_not_publish_success_elsewhere() {
+    let s = Sandbox::new();
+    let result = ok(task(&s, "2", "a").args([
+        "--json",
+        "--",
+        "sh",
+        "-c",
+        "set -e; touch marker; mkdir outside; mv cache/v1/reservations/history saved; ln -s ../../../outside cache/v1/reservations/history",
+    ]));
+    assert!(
+        text(&result.stderr)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|record| record["event"] == "rba.disk_summary" && record["history_error"] == true)
+    );
+    assert!(fs::read_dir(s.0.join("outside")).unwrap().next().is_none());
+    let history = s.0.join("cache/v1/reservations/history");
+    fs::remove_file(&history).unwrap();
+    fs::rename(s.0.join("saved"), history).unwrap();
+    assert_eq!(
+        preview(task(&s, "2", "a"))["resources"]["cache"]["reason"],
+        "no_success"
+    );
 }

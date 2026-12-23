@@ -19,6 +19,7 @@ rba pool check --manifest-path FILE [--target-dir DIR] [--private | --adaptive] 
 Runs cargo check --offline --locked --workspace --lib. JSON metrics on stdout.
 Repeat manifests for a bounded batch. Reordering requires independent requests.";
 type Trust = BTreeMap<PathBuf, String>;
+const MAX_ROUTE_BYTES: u64 = 64 * 1024;
 
 fn plain(path: &Path) -> bool {
     path.is_absolute() && path.canonicalize().is_ok_and(|p| p == path)
@@ -294,8 +295,8 @@ fn resolve(manifest: &Path, trust: &Trust, opts: &Options) -> Result<Graph> {
     })
 }
 
-// Cache only the routing decision of a verified private snapshot. Cargo
-// still checks the locked sources and all compilation inputs on every call.
+// A route can describe a snapshot or a toolchain-partitioned shared check.
+// It never stands in for running Cargo, even when every input matches.
 fn proof(manifest: &Path, graph: &Graph, group: &str, opts: &Options) -> Option<String> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::os::unix::fs::MetadataExt;
@@ -307,7 +308,16 @@ fn proof(manifest: &Path, graph: &Graph, group: &str, opts: &Options) -> Option<
     {
         return None;
     }
+    // A standalone package can become a member without its own manifest
+    // or lockfile changing. Let Cargo resolve any possible parent workspace.
+    for ancestor in graph.root.ancestors().skip(1) {
+        match ancestor.join("Cargo.toml").symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+    }
     let mut hash = DefaultHasher::new();
+    "route-v2".hash(&mut hash);
     group.hash(&mut hash);
     graph.owner.hash(&mut hash);
     graph.bindings.hash(&mut hash);
@@ -324,6 +334,11 @@ fn proof(manifest: &Path, graph: &Graph, group: &str, opts: &Options) -> Option<
             env::var_os(key).hash(&mut hash);
         }
     }
+    let external = graph
+        .bindings
+        .values()
+        .map(PathBuf::as_path)
+        .collect::<BTreeSet<_>>();
     let mut files = graph
         .local
         .iter()
@@ -347,10 +362,8 @@ fn proof(manifest: &Path, graph: &Graph, group: &str, opts: &Options) -> Option<
         // workspace root that is absent from metadata.packages. Never
         // reuse this route when inheritance is possible. Escaped TOML
         // keys already fail the backslash check above.
-        if graph
-            .bindings
-            .values()
-            .any(|dir| file == dir.join("Cargo.toml"))
+        if file.ends_with("Cargo.toml")
+            && external.contains(file.parent()?)
             && bytes.windows(b"workspace".len()).any(|w| w == b"workspace")
         {
             return None;
@@ -361,8 +374,14 @@ fn proof(manifest: &Path, graph: &Graph, group: &str, opts: &Options) -> Option<
     }
     Some(format!("{:016x}", hash.finish()))
 }
-fn private_key(graph: &Graph, group: &str, adaptive: bool) -> String {
-    let namespace = if adaptive {
+fn private_key(graph: &Graph, group: &str, opts: &Options) -> String {
+    // A forced private build creates its directory before Cargo succeeds.
+    // Never adopt ambiguous old partition directories as published snapshots.
+    let namespace = if opts.partition && opts.private {
+        format!("partition-private-v2:{group}")
+    } else if opts.partition {
+        format!("partition-check-v2:{group}")
+    } else if opts.adaptive {
         format!("adaptive:{group}")
     } else {
         "check".to_owned()
@@ -380,13 +399,13 @@ fn cached_graph(
     trust: &Trust,
     group: &str,
     opts: &Options,
-) -> Option<Graph> {
+) -> Option<(Graph, String)> {
     let root = manifest.parent()?.to_owned();
     if !opts.adaptive || !trust.contains_key(&root) {
         return None;
     }
     let m = path.symlink_metadata().ok()?;
-    if !m.is_file() || m.len() > 65536 {
+    if !m.is_file() || m.len() > MAX_ROUTE_BYTES {
         return None;
     }
     let (local, bindings, sig): (BTreeSet<PathBuf>, BTreeMap<String, PathBuf>, String) =
@@ -409,18 +428,31 @@ fn cached_graph(
     if proof(manifest, &graph, group, opts)? != sig {
         return None;
     }
-    let slot = base.join(key(&private_key(&graph, group, true)));
-    (real_dir(&slot) && real_dir(&slot.join("build"))).then_some(graph)
+    // Without a toolchain partition only reuse a private snapshot route.
+    if !opts.partition {
+        let slot = base.join(key(&private_key(&graph, group, opts)));
+        if !real_dir(&slot) || !real_dir(&slot.join("build")) {
+            return None;
+        }
+    }
+    Some((graph, sig))
 }
 fn remember(path: &Path, graph: &Graph, sig: &str) -> io::Result<()> {
+    let bytes = serde_json::to_vec(&(&graph.local, &graph.bindings, sig))?;
+    if bytes.len() as u64 > MAX_ROUTE_BYTES {
+        return Ok(());
+    }
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     let mut f = File::options()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    f.write_all(&serde_json::to_vec(&(&graph.local, &graph.bindings, sig))?)?;
-    fs::rename(tmp, path)
+    let result = f.write_all(&bytes).and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 fn wrapper(dir: &Path) -> Result<PathBuf> {
@@ -588,21 +620,24 @@ fn check(base: &Path, trust: &Trust, opts: &Options, index: usize) -> Result<(i3
     let previous = may_cache
         .then(|| cached_graph(base, &path, manifest, trust, &group, opts))
         .flatten();
-    let cached = previous.is_some();
-    let graph = match previous {
-        Some(g) => g,
-        None => resolve(manifest, trust, opts)?,
+    let mut cached = previous.is_some();
+    let (graph, sig) = match previous {
+        Some((g, sig)) => (g, Some(sig)),
+        None => {
+            let g = resolve(manifest, trust, opts)?;
+            let sig = if may_cache {
+                proof(manifest, &g, &group, opts)
+            } else {
+                None
+            };
+            (g, sig)
+        }
     };
-    let sig = if cached || !may_cache {
-        None
-    } else {
-        proof(manifest, &graph, &group, opts)
-    };
-    let metadata_ms = start.elapsed().as_millis();
-    let private_owner = private_key(&graph, &group, opts.adaptive || opts.partition);
+    let metadata_time = start.elapsed();
+    let private_owner = private_key(&graph, &group, opts);
     let (private, pin) = slot(base, &private_owner)?;
     let since = Instant::now();
-    // Wait for the project first. A hot job never needs the shared writer.
+    // Wait for the project first. Only private builds skip the shared writer.
     let mut locks = Vec::new();
     let mut waited = false;
     if opts.adaptive || opts.private {
@@ -624,12 +659,21 @@ fn check(base: &Path, trust: &Trust, opts: &Options, index: usize) -> Result<(i3
         waited |= busy;
     }
     let lock_ms = since.elapsed().as_millis();
+    let recheck = Instant::now();
     environment(opts)?;
-    if load(base)? != *trust
-        || !plain(manifest)
-        || ((waited || (cached && !isolated)) && resolve(manifest, trust, opts)? != graph)
-    {
+    if load(base)? != *trust || !plain(manifest) {
         return Err("identity_changed".into());
+    }
+    // Recheck after taking both locks. Contention always forces resolution,
+    // even if the inputs now appear unchanged.
+    if waited
+        || (cached && !opts.partition && !isolated)
+        || (sig.is_some() && proof(manifest, &graph, &group, opts) != sig)
+    {
+        if resolve(manifest, trust, opts)? != graph {
+            return Err("identity_changed".into());
+        }
+        cached = false;
     }
     if let Some(p) = &partition {
         if waited || !p.cached {
@@ -640,6 +684,7 @@ fn check(base: &Path, trust: &Trust, opts: &Options, index: usize) -> Result<(i3
             p.mark(&private)?;
         }
     }
+    let metadata_ms = (metadata_time + recheck.elapsed()).as_millis();
     let wrapper = wrapper(&private)?;
     let shared = share::Shared::explicit(owner, wrapper, graph.bindings.clone());
     shared
@@ -708,8 +753,10 @@ fn check(base: &Path, trust: &Trust, opts: &Options, index: usize) -> Result<(i3
     };
     if code == 0 && opts.adaptive && !isolated {
         let started = Instant::now();
-        gc::invalidate(&private)?;
-        pin.set_modified(SystemTime::now())?;
+        if cfg!(target_os = "macos") {
+            gc::invalidate(&private)?;
+            pin.set_modified(SystemTime::now())?;
+        }
         row["snapshot"] = json!(match snapshot(&build, &destination) {
             Ok(()) => "ready",
             Err(_) => "unavailable",
@@ -717,7 +764,8 @@ fn check(base: &Path, trust: &Trust, opts: &Options, index: usize) -> Result<(i3
         row["snapshot_ms"] = json!(started.elapsed().as_millis());
     }
     if code == 0
-        && (isolated || row["snapshot"] == "ready")
+        && !cached
+        && (opts.partition || isolated || row["snapshot"] == "ready")
         && let Some(sig) = sig
         && proof(manifest, &graph, &group, opts).as_ref() == Some(&sig)
     {
@@ -737,12 +785,13 @@ fn check(base: &Path, trust: &Trust, opts: &Options, index: usize) -> Result<(i3
         row["incremental"] = json!(opts.incremental);
         row["decision"] = json!(match (opts.adaptive, isolated) {
             (true, true) => "private_snapshot",
+            (true, false) if cached => "shared_route_cached",
             (true, false) => "cold_partition",
             (false, true) => "forced_private",
             (false, false) => "forced_shared",
         });
     }
-    row["metadata_cached"] = json!(cached && isolated && !waited);
+    row["metadata_cached"] = json!(cached);
     row["metadata_ms"] = json!(metadata_ms);
     if code != 0 {
         row["reason_code"] = json!("cargo_failed");

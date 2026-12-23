@@ -120,9 +120,14 @@ fn budget(id: u64, peak: u64, mut floor: u64, jobs: &Jobs) -> Result<Budget> {
 
 fn active(dir: &Path, cleanup: bool) -> Result<Jobs> {
     let mut jobs = Vec::new();
+    let mut legacy = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
+        if cleanup && legacy.len() < 64 && name.to_str().is_some_and(warm::legacy_name) {
+            legacy.push(entry.path());
+            continue;
+        }
         let Some(token) = name
             .to_str()
             .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -142,6 +147,11 @@ fn active(dir: &Path, cleanup: bool) -> Result<Jobs> {
             }
             Err(TryLockError::Error(err)) => return Err(err.into()),
         }
+    }
+    // Never move a record while an older guard can still be writing it.
+    // Already under the registration lock. Previews never migrate files.
+    if jobs.is_empty() && !legacy.is_empty() {
+        warm::migrate(dir, legacy);
     }
     Ok(jobs)
 }
