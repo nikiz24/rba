@@ -1,10 +1,18 @@
 use super::*;
 
-fn guard(s: &Sandbox) -> Command {
+fn peak_mib(s: &Sandbox) -> u64 {
     // Each guard can fit comfortably by itself, but two cannot start even
     // before the first writes anything. No actual pressure on the test host.
     let free = fs2::statvfs(&s.0).unwrap().available_space() >> 20;
-    let peak = (free * 3 / 4).to_string();
+    free * 3 / 4
+}
+
+fn guard(s: &Sandbox) -> Command {
+    guard_with_peak(s, peak_mib(s))
+}
+
+fn guard_with_peak(s: &Sandbox, peak_mib: u64) -> Command {
+    let peak = peak_mib.to_string();
     let mut cmd = s.rba(&["guard", "--peak-mib", &peak, "--json"]);
     cmd.env("TMPDIR", &s.0);
     cmd
@@ -258,7 +266,11 @@ fn guard_preview_is_read_only_and_never_executes_the_payload() {
 #[test]
 fn preview_accounts_for_live_guards_and_leaves_stale_records_alone() {
     let s = Sandbox::new();
-    let mut child = guard(&s)
+    // Concurrent builds can change free space between the reservation and preview.
+    // Both commands must request the exact same peak for the comparison below.
+    let peak = peak_mib(&s);
+    let request = || guard_with_peak(&s, peak);
+    let mut child = request()
         .args(["--", "sh", "-c", "touch ready; read line || :"])
         .stdin(Stdio::piped())
         .stderr(Stdio::null())
@@ -269,11 +281,12 @@ fn preview_accounts_for_live_guards_and_leaves_stale_records_alone() {
         s.0.join("cache/v1/reservations/00000000000000000000000000000000");
     fs::write(&stale, "stale").unwrap();
     let check =
-        || -> Value { serde_json::from_slice(&ok(guard(&s).arg("--dry-run")).stdout).unwrap() };
+        || -> Value { serde_json::from_slice(&ok(request().arg("--dry-run")).stdout).unwrap() };
     let during = check();
     assert_eq!(during["can_start"], false);
     let v = &during["volumes"][0];
     assert_eq!(v["active_reservations"], 1);
+    assert_eq!(v["peak_bytes"], peak * 1024 * 1024);
     assert_eq!(v["active_peak_bytes"], v["peak_bytes"]);
     assert!(v["shortfall_bytes"].as_u64().unwrap() > 0);
     drop(child.stdin.take());
